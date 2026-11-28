@@ -58,13 +58,15 @@
  *
  * Rules of the road (the chip has no FPU and no libgcc): integers only, no float, no 64-bit division.
  * tests/host.c runs this file on a computer; web/emu in the browser. What platform.c offers: docs/API.md. */
-#define APP_NAME "CS-1X"
+#define APP_NAME "TRANCEQ"
+#define SONG_AT 0x0009A000u                     /* Trancequilizer: the song (its own sector, after the user performances') */
 #define BANK_AT 0x00099000u                     /* the user performances: the sector after CS-1's (0x98000), so CS-1's presets survive */
 #include "platform.c"
 #include <stddef.h>                              /* offsetof (no libc call: a constant) */
 #include "cs1_dsp.h"
 #include "cs1_voice.h"
 #include "cs1x_perf.h"
+#include "cs1x_multi.h"
 #include "cs1_presets.h"
 #include "cs1_random.h"
 
@@ -72,7 +74,7 @@
 static void app_audio(int32_t *out, uint32_t n) { voices_block(out, n); }
 
 typedef struct {                                      /* what survives a power-off */
-    uint8_t magic, oct_plus2, chan, tone[2], sound;
+    uint8_t magic, oct_plus2, chan, unused0[3];
     uint8_t midi_chan, expr, pc_on;                  /* MIDI: the channel (0 = all), the expression CC (0 = pressure
                                                       * only), program change on */
     uint8_t nlearn;                                  /* MIDI learn: CCs bound to parameters (REC, a knob, a CC) */
@@ -85,17 +87,18 @@ typedef struct {                                      /* what survives a power-o
     uint8_t tune, trans, vel_curve;                  /* MAIN: master tune (64 = A440, +-98 cents), transpose (24 = none, +-24 semitones); MODES: the MIDI velocity curve (64 linear) */
     uint8_t scene_cc;                                /* SCENE: the CC that morphs scene 1 to scene 2 (0 = none) */
     struct { uint8_t cc, page, knob; } learn[16];
-    patch_t patch;
-    perf_t perf;                                     /* the performance's knobs, scenes and arpeggiator */
 } settings_t;
 _Static_assert(sizeof(settings_t) <= 256, "the settings fit the platform's 256 bytes");
 static settings_t set;
+static uint8_t trk_tone[NTRKS][2], trk_sound[NTRKS];
+static uint8_t sel_trk = 1u + TR_PAD;                  /* the track selected: 0 DRUMS, 1 BASS, 2 ARP, 3 PAD */
+static void changed(void);   /* each synth track's tones and its performance (its number) */
 static uint8_t knob_bank;                             /* HOME's knobs: 0 CUTOFF RESO ATTACK RELEASE, 1 ASSIGN 1 ASSIGN 2 BALANCE MORPH */
 static uint8_t sustain, sus_held[128 / 8];             /* the pedal (or HOLD without the arpeggiator), and the notes released under it */
 
 /* ---- the panel: pages of four parameters, in the CS-80's sections; each a slider with the panel's cap colour
  * and its top / bottom legend */
-enum { K_NUM = 0, K_BIP, K_FEET, K_WAVE, K_LWAVE, K_ONOFF, K_CHO, K_MCHAN, K_EXPR, K_DIV, K_LDIV, K_TEMPO, K_SUS, K_CENT, K_SEMI, K_SCOPE, K_CAT, K_ARPT, K_ARPD, K_BPM, K_ASG, K_LAY, K_OCT1, K_VEL0, K_SCC, K_ONOFFI, K_FMR };   /* how a value is shown */
+enum { K_NUM = 0, K_BIP, K_FEET, K_WAVE, K_LWAVE, K_ONOFF, K_CHO, K_MCHAN, K_EXPR, K_DIV, K_LDIV, K_TEMPO, K_SUS, K_CENT, K_SEMI, K_SCOPE, K_CAT, K_ARPT, K_ARPD, K_BPM, K_ASG, K_LAY, K_OCT1, K_VEL0, K_SCC, K_ONOFFI, K_FMR, K_CHORD, K_ROOT, K_SCALE, K_SCN3, K_DPAT, K_PLUS1, K_LVL };   /* how a value is shown */
 /* the randomiser's knobs (RANDOM page): not kept across a power-off */
 typedef struct { uint8_t amount, scope, cat, roll; } rnd_t;
 static rnd_t rnd = {48, 0, 0, 0};
@@ -107,10 +110,12 @@ typedef struct { const char *name; uint8_t off, max, kind, global, color; const 
 #define ST(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(settings_t, f), max, kind, 2, c, hi, lo}
 #define RN(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(rnd_t, f), max, kind, 3, c, hi, lo}
 #define PF(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(perf_t, f), max, kind, 4, c, hi, lo}
+#define SG(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(song_t, f), max, kind, 5, c, hi, lo}   /* the song's */
+#define SC(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(sect_t, f), max, kind, 6, c, hi, lo}   /* the section's */
 #define NONE {0, 0, 0, 0, 0, 0, 0, 0}
 typedef struct { const char *title; pdesc_t p[4]; } page_t;
 enum { PG_HOME = 0, PG_VCO, PG_VCO2, PG_VCF, PG_FENV, PG_VENV, PG_VCA2, PG_TOUCH,
-       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_ARP, PG_ARP2, PG_SCN, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, NPAGE };
+       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_ARP, PG_ARP2, PG_SCN, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, PG_SONG, PG_SECT, PG_CHORD1, PG_CHORD2, PG_MIX, NPAGE };
 static const page_t PAGES[NPAGE] = {
     {"PERFORMANCE", {PF(kn[KN_CUT], "CUTOFF", 127, K_BIP, CG, "+", "-"), PF(kn[KN_RES], "RESO", 127, K_BIP, CR, "+", "-"),
                      PF(kn[KN_ATK], "ATTACK", 127, K_BIP, CK, "+", "-"), PF(kn[KN_REL], "RELEASE", 127, K_BIP, CY, "+", "-")}},
@@ -171,12 +176,22 @@ static const page_t PAGES[NPAGE] = {
     {"KEYS",   {ST(key_sense, "SENSE", 1, K_ONOFF, CK, "", ""), ST(key_drive, "DRIVE", 4, K_NUM, CW, "4", "0"),
                 ST(key_curve, "CURVE", 127, K_NUM, CG, "SOFT", "HARD"), ST(key_light, "LIGHT", 127, K_NUM, CW, "HIGH", "LOW")}},
     {"KEYS 2", {ST(key_at, "SENSIT", 127, K_NUM, CG, "HIGH", "LOW"), ST(key_topvel, "TOP VEL", 127, K_NUM, CW, "127", "1"), NONE, NONE}},
+    {"SONG",   {SG(bpm, "TEMPO", 200, K_BPM, CK, "240", "40"), SG(root, "KEY", 11, K_ROOT, CW, "B", "C"),
+                SG(scale, "SCALE", 1, K_SCALE, CK, "MAJ", "MIN"), SG(nsect, "SECTNS", NSECT, K_NUM, CW, "8", "1")}},
+    {"SECTION", {{"SECT", 0, NSECT - 1u, K_PLUS1, 7, CW, "8", "1"}, SC(bars, "BARS", NBARS, K_NUM, CW, "8", "1"),
+                 SC(scene, "SCENE", 2, K_SCN3, CK, "", ""), SC(drums, "DRUMS", NDPAT - 1u, K_DPAT, CK, "", "")}},
+    {"CHORDS", {SC(chord[0], "BAR 1", 6, K_CHORD, CG, "", ""), SC(chord[1], "BAR 2", 6, K_CHORD, CG, "", ""),
+                SC(chord[2], "BAR 3", 6, K_CHORD, CG, "", ""), SC(chord[3], "BAR 4", 6, K_CHORD, CG, "", "")}},
+    {"CHORDS 2", {SC(chord[4], "BAR 5", 6, K_CHORD, CG, "", ""), SC(chord[5], "BAR 6", 6, K_CHORD, CG, "", ""),
+                  SC(chord[6], "BAR 7", 6, K_CHORD, CG, "", ""), SC(chord[7], "BAR 8", 6, K_CHORD, CG, "", "")}},
+    {"MIX",    {SG(level[0], "DRUMS", 127, K_NUM, CS, "10", "0"), SG(level[1], "BASS", 127, K_NUM, CS, "10", "0"),
+                SG(level[2], "ARP", 127, K_NUM, CS, "10", "0"), SG(level[3], "PAD", 127, K_NUM, CS, "10", "0")}},
 };
 /* the pages a button cycles through, for the "2/4" in the header: {first, count} by page */
 static const uint8_t PAGE_GROUP[NPAGE][2] = {
     {PG_HOME, 1}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11},
     {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8},
-    {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}};
+    {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}};
 static const char *const N_FEET[6] = {"16'", "8'", "5.3'", "4'", "2.7'", "2'"};
 static const char *const N_WAVE[NWAVE] = {"SAW", "PULSE", "BOTH", "FM"};
 static const char *const N_LWAVE[6] = {"SINE", "TRI", "SAW", "SAW DN", "SQR", "NOISE"};
@@ -439,13 +454,15 @@ static const sound_t SOUNDS[] = {
 #define NUSER 24u
 #define SLOT_SZ 168u
 #define SLOT_MAGIC 0xC5u
-typedef struct { uint8_t magic, tone[2], layout, cat; patch_t patch; perf_t perf; } slot_t;   /* layout 1; cat: its category, 0 = by its panel */
+typedef struct { uint8_t magic, tone[2], layout, cat; patch_t pt; perf_t pf; } slot_t;   /* layout 1; cat: its category, 0 = by its panel */
 _Static_assert(sizeof(slot_t) <= SLOT_SZ, "a slot fits its 168 bytes");
 _Static_assert(NUSER * SLOT_SZ <= 4096u, "the bank fits its sector");
 static union { slot_t slot[NUSER]; uint8_t raw[NUSER * SLOT_SZ]; } bank;
 static uint8_t bank_ok;
-static patch_t loaded;                                /* the panel as the sound or slot left it: the star, RECALL */
-static perf_t loaded_perf;                            /* the performance as it left it */
+static patch_t loadeds[NTRKS];                        /* each track's panel as the sound or slot left it: the star */
+static perf_t loaded_perfs[NTRKS];                    /* .. its performance */
+#define loaded loadeds[edit_trk]
+#define loaded_perf loaded_perfs[edit_trk]
 static slot_t *slot_at(uint32_t i) { return (slot_t *)(bank.raw + (i % NUSER) * SLOT_SZ); }
 static int patch_valid(const patch_t *p)            /* every byte a knob could have made: the tables are indexed by them unchecked */
 {
@@ -457,19 +474,20 @@ static int patch_valid(const patch_t *p)            /* every byte a knob could h
         if (p->ch[ch].feet > 5u || p->ch[ch].wave >= NWAVE) return 0;
     return p->lfo_wave <= 5u && p->gliss <= 1u && p->cho_mode <= 3u && p->dly_ping <= 1u && p->dly_sync <= 7u && p->lfo_sync <= 5u && p->rv_shift <= 24u;
 }
-static int slot_used(uint32_t i) { return slot_at(i)->magic == SLOT_MAGIC && patch_valid(&slot_at(i)->patch) && perf_valid(&slot_at(i)->perf); }
+static int slot_used(uint32_t i) { return slot_at(i)->magic == SLOT_MAGIC && patch_valid(&slot_at(i)->pt) && perf_valid(&slot_at(i)->pf); }
 static uint8_t *param_ptr(const pdesc_t *d)
 {
-    return d->global == 4 ? (uint8_t *)&perf + d->off : d->global == 3 ? (uint8_t *)&rnd + d->off : d->global == 2 ? (uint8_t *)&set + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
+    return d->global == 7 ? &edit_sect : d->global == 6 ? (uint8_t *)&song.sect[edit_sect % NSECT] + d->off :
+           d->global == 5 ? (uint8_t *)&song + d->off : d->global == 4 ? (uint8_t *)&perf + d->off : d->global == 3 ? (uint8_t *)&rnd + d->off : d->global == 2 ? (uint8_t *)&set + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
 }
-#define TONE_OWN 255u                                 /* set.tone: the layer is the performance's own, not one of the tones */
+#define TONE_OWN 255u                                 /* trk_tone[edit_trk]: the layer is the performance's own, not one of the tones */
 static void tone_load(uint32_t ch, uint32_t tone)     /* a channel's tone, keeping its feet and level */
 {
     uint8_t feet = patch.ch[ch].feet, level = patch.ch[ch].level;
     patch.ch[ch] = TONES[tone % NTONE];
     patch.ch[ch].feet = feet;
     patch.ch[ch].level = level;
-    set.tone[ch] = (uint8_t)(tone % NTONE);
+    trk_tone[edit_trk][ch] = (uint8_t)(tone % NTONE);
 }
 #define DEF(v, d) ((v) ? (v) : (d))
 static void sound_load(uint32_t i)
@@ -477,7 +495,7 @@ static void sound_load(uint32_t i)
     const sound_t *sd = &SOUNDS[i % NSOUND];
     uint32_t ch;
     for (ch = 0; ch < NCH; ch++) {
-        if (sd->xl) { patch.ch[ch] = sd->xl[ch]; set.tone[ch] = TONE_OWN; continue; }   /* CS-1X: the performance's own layer */
+        if (sd->xl) { patch.ch[ch] = sd->xl[ch]; trk_tone[edit_trk][ch] = TONE_OWN; continue; }   /* CS-1X: the performance's own layer */
         tone_load(ch, sd->tone[ch]);
         patch.ch[ch].feet = sd->feet1[ch] ? (uint8_t)(sd->feet1[ch] - 1u) : (uint8_t)FT_8;
         patch.ch[ch].level = DEF(sd->level[ch], 110);
@@ -538,7 +556,7 @@ static void sound_load(uint32_t i)
         if (sd->tw[i].ch != 1u) ((uint8_t *)&patch.ch[0])[sd->tw[i].off] = sd->tw[i].val;
         if (sd->tw[i].ch != 0u) ((uint8_t *)&patch.ch[1])[sd->tw[i].off] = sd->tw[i].val;
     }
-    set.sound = (uint8_t)(sd - SOUNDS);
+    trk_sound[edit_trk] = (uint8_t)(sd - SOUNDS);
 }
 
 static uint32_t classify(const patch_t *p)            /* a guess at a category from the panel alone (right about half the time: a pad, strings
@@ -563,7 +581,7 @@ static uint32_t cat_of(uint32_t i)                     /* a sound's category, a 
 {
     if (i < NSOUND) return SOUNDS[i].cat;
     if (!slot_used(i - NSOUND)) return C_USER;
-    return slot_at(i - NSOUND)->cat && slot_at(i - NSOUND)->cat < C_USER ? slot_at(i - NSOUND)->cat : classify(&slot_at(i - NSOUND)->patch);
+    return slot_at(i - NSOUND)->cat && slot_at(i - NSOUND)->cat < C_USER ? slot_at(i - NSOUND)->cat : classify(&slot_at(i - NSOUND)->pt);
 }
 static int cat_match(uint32_t i)
 {
@@ -575,25 +593,25 @@ static void slot_load(uint32_t i)                     /* a user preset onto the 
 {
     const slot_t *sl = slot_at(i);
     if (!slot_used(i)) return;
-    patch = sl->patch;
+    patch = sl->pt;
     if (!sl->layout) { patch.drive = 0; patch.drive_lv = 64; patch.eq_lo = patch.eq_hi = 64; }   /* (an older slot: the fields it did not have, at rest) */
-    perf = sl->perf; morph = 0; scene_at = 1;
-    set.tone[0] = sl->tone[0] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[0] % NTONE;
-    set.tone[1] = sl->tone[1] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[1] % NTONE;
-    set.sound = (uint8_t)(NSOUND + i % NUSER);
+    perf = sl->pf; morph = 0; scene_at = 1;
+    trk_tone[edit_trk][0] = sl->tone[0] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[0] % NTONE;
+    trk_tone[edit_trk][1] = sl->tone[1] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[1] % NTONE;
+    trk_sound[edit_trk] = (uint8_t)(NSOUND + i % NUSER);
 }
 static void slot_store(uint32_t i)                    /* the panel into a user preset, and the bank to flash */
 {
     slot_t *sl = slot_at(i);
     sl->magic = SLOT_MAGIC;
-    sl->tone[0] = set.tone[0];
-    sl->tone[1] = set.tone[1];
+    sl->tone[0] = trk_tone[edit_trk][0];
+    sl->tone[1] = trk_tone[edit_trk][1];
     sl->layout = 1;
     sl->cat = (uint8_t)(cat_sel == C_ALL || cat_sel == C_USER ? classify(&patch) : cat_sel);   /* the category browsed at the save, else a guess */
-    sl->patch = patch;
-    sl->perf = perf;
+    sl->pt = patch;
+    sl->pf = perf;
     bank_save(bank.raw, sizeof bank.raw);
-    set.sound = (uint8_t)(NSOUND + i % NUSER);
+    trk_sound[edit_trk] = (uint8_t)(NSOUND + i % NUSER);
     loaded = patch; loaded_perf = perf;
 }
 static void sound_or_slot_load(uint32_t i)            /* the ALGO list: the sounds, then the user slots */
@@ -624,14 +642,14 @@ static const char *sound_name(uint32_t i, char *buf)  /* buf: 8 bytes, for "U07"
 
 static const char *layer_name(uint32_t ch)            /* the tone's name, or the performance's name for its own layer */
 {
-    if (set.tone[ch] != TONE_OWN) return TONE_NAMES[set.tone[ch] % NTONE];
-    if (set.sound < NSOUND && SOUNDS[set.sound].xl && SOUNDS[set.sound].ln[ch]) return SOUNDS[set.sound].ln[ch];
+    if (trk_tone[edit_trk][ch] != TONE_OWN) return TONE_NAMES[trk_tone[edit_trk][ch] % NTONE];
+    if (trk_sound[edit_trk] < NSOUND && SOUNDS[trk_sound[edit_trk]].xl && SOUNDS[trk_sound[edit_trk]].ln[ch]) return SOUNDS[trk_sound[edit_trk]].ln[ch];
     return ch ? "LAYER II" : "LAYER I";
 }
 static int tone_edited(uint32_t ch)                    /* the channel's panel differs from its tone (or its performance's layer) */
 {
-    const chan_patch_t *t = &TONES[set.tone[ch] % NTONE], *c = &patch.ch[ch];
-    if (set.tone[ch] == TONE_OWN) t = &loaded.ch[ch];
+    const chan_patch_t *t = &TONES[trk_tone[edit_trk][ch] % NTONE], *c = &patch.ch[ch];
+    if (trk_tone[edit_trk][ch] == TONE_OWN) t = &loaded.ch[ch];
     const uint8_t *a = (const uint8_t *)t, *b = (const uint8_t *)c;
     uint32_t i;
     for (i = 0; i < sizeof *t; i++)
@@ -678,6 +696,12 @@ static void fmt_value(const pdesc_t *d, uint32_t v, char *s)   /* up to 6 charac
     case K_FEET: src = N_FEET[v % 6u]; break;
     case K_WAVE: src = N_WAVE[v >= NWAVE ? NWAVE - 1u : v]; break;
     case K_ARPT: src = N_ARPT[v >= NARPT ? NARPT - 1u : v]; break;
+    case K_CHORD: { static char cb[8]; chord_name(v % 7u, cb); src = cb; break; }
+    case K_ROOT: src = N_NOTE[v % 12u]; break;
+    case K_SCALE: src = v ? "MAJ" : "MIN"; break;
+    case K_SCN3: src = v == 0u ? "1" : v == 1u ? "2" : "BUILD"; break;
+    case K_DPAT: src = DRUM_PATS[v % NDPAT].name; break;
+    case K_PLUS1: n += 1; break;
     case K_ARPD: src = N_ARD[v >= NARD ? NARD - 1u : v]; break;
     case K_ASG: src = N_AS[v >= NAS ? NAS - 1u : v]; break;
     case K_LAY: src = N_LAYERS[v & 3u]; break;
@@ -725,8 +749,10 @@ static void fmt_value(const pdesc_t *d, uint32_t v, char *s)   /* up to 6 charac
 }
 
 /* the section's title between two rules, the channel on the right (orange, as a lit button), the load on the left */
+static void home_head(void);
 static void draw_header(uint32_t load)
 {
+    if (page == PG_HOME) { home_head(); return; }      /* (HOME's own: the song's place) */
     const page_t *pg = &PAGES[page];
     char s[8];
     int32_t w = text_w(&FONT_S, pg->title), x0 = (240 - w) / 2;
@@ -778,7 +804,8 @@ static void draw_param(uint32_t k)
     v = *param_ptr(d);
     {                                                  /* a value that is a word (a pattern, a target): above the slot, in
                                                         * the top legend's place, not beside the cap where it has no room */
-        int word = d->kind == K_ARPT || d->kind == K_ARPD || d->kind == K_ASG || d->kind == K_LAY || (d->kind == K_VEL0 && !v);
+        int word = d->kind == K_ARPT || d->kind == K_ARPD || d->kind == K_ASG || d->kind == K_LAY || (d->kind == K_VEL0 && !v) ||
+                   d->kind == K_DPAT || d->kind == K_SCN3;
         if (word) {
             int32_t w;
             fmt_value(d, v, s);
@@ -815,130 +842,185 @@ static void draw_param(uint32_t k)
 static uint32_t home_sig[5];
 static uint32_t sig_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 static void put_num3(char *s, uint32_t n) { s[0] = (char)('0' + n / 100u % 10u); s[1] = (char)('0' + n / 10u % 10u); s[2] = (char)('0' + n % 10u); }
-static void home_lcd(void)
+/* Trancequilizer's HOME: the section and where the song is, the selected track and its sound, the chord lane, the four
+ * tracks (their patterns, muted or not, the step), and the knobs of the selected track */
+static const char *const N_TRK[4] = {"DRUMS", "BASS", "ARP", "PAD"};
+static const char *const N_SECTN[3] = {"SCENE 1", "SCENE 2", "BUILD"};
+static uint32_t home_knob_val(uint32_t k)              /* HOME's knob k now, 0..its max */
+{
+    if (sel_trk == 0u)
+        return k == 0u ? song.sect[edit_sect].drums : k == 1u ? song.level[0] : k == 2u ? song.duck : song.kick_decay;
+    if (knob_bank == 2u) {
+        uint8_t *pat = edit_trk == TR_BASS ? &song.bass_pat : edit_trk == TR_ARP ? &song.arp_pat : &song.pad_gate;
+        uint8_t *oc = edit_trk == TR_BASS ? &song.bass_oct : edit_trk == TR_ARP ? &song.arp_oct : &song.pad_oct;
+        return k == 0u ? *pat : k == 1u ? *oc : k == 2u ? song.level[sel_trk] : !(song.sect[edit_sect].mute >> sel_trk & 1u);
+    }
+    return knob_bank ? (k == 3u ? morph : perf.kn[KN_AS1 + k]) : perf.kn[k];
+}
+static uint32_t home_knob_max(uint32_t k)
+{
+    if (sel_trk == 0u) return k == 0u ? NDPAT - 1u : 127u;
+    if (knob_bank == 2u)
+        return k == 0u ? (edit_trk == TR_BASS ? NBPAT : edit_trk == TR_ARP ? NAPAT : NGPAT) - 1u : k == 1u ? 4u : k == 2u ? 127u : 1u;
+    return 127u;
+}
+static const char *home_knob_label(uint32_t k)
+{
+    static const char *const DR[4] = {"PATTERN", "LEVEL", "DUCK", "KICK"}, *const C[4] = {"PATTERN", "OCTAVE", "LEVEL", "PLAY"};
+    if (sel_trk == 0u) return DR[k & 3u];
+    if (knob_bank == 2u) return edit_trk == TR_PAD && k == 0u ? "GATE" : C[k & 3u];
+    return knob_bank ? (k < 2u ? N_AS_SHORT[perf.as_tgt[k] % NAS] : k == 2u ? "BAL" : "MORPH") : N_KN[k];
+}
+static void home_knob_set(uint32_t k, uint32_t v)       /* DRUMS' knobs, and bank C's */
+{
+    if (sel_trk == 0u) {
+        if (k == 0u) song.sect[edit_sect].drums = (uint8_t)v;
+        else if (k == 1u) song.level[0] = (uint8_t)v;
+        else if (k == 2u) song.duck = (uint8_t)v;
+        else song.kick_decay = (uint8_t)v;
+    } else if (k == 0u) *(edit_trk == TR_BASS ? &song.bass_pat : edit_trk == TR_ARP ? &song.arp_pat : &song.pad_gate) = (uint8_t)v;
+    else if (k == 1u) *(edit_trk == TR_BASS ? &song.bass_oct : edit_trk == TR_ARP ? &song.arp_oct : &song.pad_oct) = (uint8_t)v;
+    else if (k == 2u) song.level[sel_trk] = (uint8_t)v;
+    else if (v) song.sect[edit_sect].mute &= (uint8_t)~(1u << sel_trk);
+    else song.sect[edit_sect].mute |= (uint8_t)(1u << sel_trk);
+    changed();
+}
+static const char *home_knob_text(uint32_t k, char *b)   /* a word for the value, or 0: the number */
+{
+    uint32_t v = home_knob_val(k);
+    if (sel_trk == 0u && k == 0u) return DRUM_PATS[v % NDPAT].name;
+    if (sel_trk && knob_bank == 2u) {
+        if (k == 0u) return edit_trk == TR_BASS ? BASS_PATS[v % NBPAT].name : edit_trk == TR_ARP ? ARP_PATS[v % NAPAT].name : GATE_PATS[v % NGPAT].name;
+        if (k == 1u) { b[0] = v < 2u ? '-' : '+'; b[1] = (char)('0' + (v < 2u ? 2u - v : v - 2u)); b[2] = 0; return b; }
+        if (k == 3u) return v ? "ON" : "MUTE";
+    }
+    return 0;
+}
+static void home_head(void)                            /* PLAY / STOP, the section, bar.step, the tempo */
+{
+    char s[32];
+    uint32_t i = 0, b = seq_bar + 1u, st = seq_step / 4u + 1u;
+    const char *nm;
+    cv_begin(240, 24, C_PANEL);
+    cv_rect(0, 2, 22, 20, seq_playing ? C_ACC : C_SLOT);
+    cv_text(seq_playing ? 6 : 4, 4, &FONT_S, seq_playing ? ">" : "[]", seq_playing ? C_PANEL : C_LEG);
+    s[i++] = 'S'; s[i++] = (char)('1' + (seq_playing ? seq_sect : edit_sect) % 9u); s[i++] = ' ';
+    for (nm = N_SECTN[song.sect[(seq_playing ? seq_sect : edit_sect) % NSECT].scene % 3u]; *nm; ) s[i++] = *nm++;
+    s[i] = 0;
+    cv_text(28, 4, &FONT_S, s, C_SILK);
+    i = 0;
+    if (b >= 10u) s[i++] = (char)('0' + b / 10u);
+    s[i++] = (char)('0' + b % 10u); s[i++] = '.'; s[i++] = (char)('0' + st); s[i++] = ' '; s[i++] = ' ';
+    { uint32_t bpm = 40u + song.bpm; if (bpm >= 100u) s[i++] = (char)('0' + bpm / 100u); s[i++] = (char)('0' + bpm / 10u % 10u); s[i++] = (char)('0' + bpm % 10u); }
+    s[i] = 0;
+    cv_text(236 - text_w(&FONT_S, s), 4, &FONT_S, s, C_LEG);
+    cv_blit(0, 0);
+}
+static void home_lcd(void)                             /* the selected track, its sound */
 {
     char s[24], nb[8];
-    const char *nm = sound_name(set.sound, nb);
-    uint32_t i = 0, j = 0;
-    cv_begin(240, 64, C_PANEL);
-    cv_rect(2, 0, 236, 64, C_LCDD);
-    cv_rect(3, 1, 234, 62, C_LCD);
-    if (set.sound < NSOUND) { s[i++] = 'P'; put_num3(s + i, set.sound + 1u); i += 3; }
-    else { s[i++] = 'U'; s[i++] = (char)('0' + (set.sound - NSOUND + 1u) / 10u); s[i++] = (char)('0' + (set.sound - NSOUND + 1u) % 10u); }
-    s[i++] = ' '; s[i++] = ' ';
-    { const char *c = set.sound < NSOUND ? N_CAT[SOUNDS[set.sound].cat] : "USER"; while (*c) s[i++] = *c++; }
+    const char *nm = sel_trk ? sound_name(trk_sound[edit_trk], nb) : DRUM_PATS[song.sect[edit_sect].drums % NDPAT].name;
+    uint32_t i = 0;
+    cv_begin(240, 38, C_PANEL);
+    cv_rect(2, 0, 236, 38, C_LCDD);
+    cv_rect(3, 1, 234, 36, C_LCD);
+    cv_text(10, 4, &FONT_L, N_TRK[sel_trk % 4u], C_LCDT);
+    while (*nm && i < 16u) s[i++] = *nm++;
+    if (sel_trk && sound_edited()) s[i++] = '*';
     s[i] = 0;
-    cv_text(10, 3, &FONT_S, s, C_LCDT);
-    if (sound_edited()) { cv_rect(190, 4, 40, 15, C_LCDT); cv_text(194, 3, &FONT_S, "EDIT", C_LCD); }
-    i = 0;
-    while (nm[j] && i < 13u) s[i++] = nm[j++];
-    s[i] = 0;
-    cv_text(10, 24, &FONT_L, s, C_LCDT);
+    cv_text(230 - text_w(&FONT_S, s), 12, &FONT_S, s, C_LCDT);
     cv_blit(0, 26);
 }
-static void home_scenes(void)                          /* [SCENE 1] the morph's bar [SCENE 2] */
+static void home_chords(void)                          /* the chord lane of the section: a cell a bar, the bar playing lit */
 {
-    uint32_t sc;
-    int32_t x = 66 + (int32_t)morph * 108 / 127;
-    cv_begin(240, 22, C_PANEL);
-    for (sc = 0; sc < 2u; sc++) {
-        int32_t bx = sc ? 180 : 0;
-        int on = scene_at == sc + 1u;
-        cv_rect(bx, 1, 60, 20, on ? C_ACC : C_SLOT);
-        cv_text(bx + 6, 3, &FONT_S, sc ? "SCENE2" : "SCENE1", on ? C_PANEL : C_LEG);
-    }
-    cv_rect(66, 10, 109, 3, C_SLOT);
-    cv_rect(66, 10, x - 66, 3, CAP[CW]);
-    cv_rect(x - 2, 4, 5, 15, scene_at ? C_LEG : C_SILK);
-    cv_blit(0, 92);
-}
-static void home_arp(void)                             /* ARP UP/DN 2 OCT 1/16 138 BPM HOLD */
-{
-    char s[40];
-    uint32_t i = 0;
-    const char *c;
-    uint16_t col = perf.arp_on ? C_SILK : C_LEG;
+    const sect_t *c = &song.sect[(seq_playing ? seq_sect : edit_sect) % NSECT];
+    uint32_t b, n = c->bars ? c->bars : 1u, w = 240u / n;
+    char nm[8];
     cv_begin(240, 20, C_PANEL);
-    cv_rect(0, 1, 40, 18, perf.arp_on ? C_ACC : C_SLOT);
-    cv_text(6, 2, &FONT_S, "ARP", perf.arp_on ? C_PANEL : C_LEG);
-    for (c = N_ARPT[perf.arp_type % NARPT]; *c; ) s[i++] = *c++;
-    s[i++] = ' '; s[i++] = (char)('1' + perf.arp_oct % 4u); s[i++] = 'O'; s[i++] = 'C'; s[i++] = 'T'; s[i++] = ' ';
-    for (c = N_ARD[perf.arp_div % NARD]; *c; ) s[i++] = *c++;
-    s[i] = 0;
-    cv_text(46, 2, &FONT_S, s, col);
-    i = 0;
-    if (arp_ext) { s[i++] = 'E'; s[i++] = 'X'; s[i++] = 'T'; }
-    else { uint32_t b = 40u + perf.arp_bpm; if (b >= 100u) s[i++] = (char)('0' + b / 100u); s[i++] = (char)('0' + b / 10u % 10u); s[i++] = (char)('0' + b % 10u); }
-    s[i] = 0;
-    cv_text(170, 2, &FONT_S, s, col);
-    if (perf.arp_hold || (!perf.arp_on && sustain)) { cv_rect(204, 1, 36, 18, CAP[CY]); cv_text(207, 2, &FONT_S, "HOLD", C_PANEL); }
-    cv_blit(0, 118);
+    for (b = 0; b < n; b++) {
+        int on = seq_playing && b == seq_bar;
+        int32_t x = (int32_t)(b * w);
+        cv_rect(x + 1, 1, (int32_t)w - 2, 18, on ? C_ACC : C_SLOT);
+        chord_name(c->chord[b % NBARS], nm);
+        cv_text(x + ((int32_t)w - text_w(&FONT_S, nm)) / 2, 2, &FONT_S, nm, on ? C_PANEL : C_SILK);
+    }
+    cv_blit(0, 66);
 }
-static uint32_t home_knob_val(uint32_t k) { return knob_bank ? (k == 3u ? morph : perf.kn[KN_AS1 + k]) : perf.kn[k]; }
-static void home_knobs(void)                           /* four dials: the arc lit from the centre (from the left for MORPH) */
+static void home_tracks(void)                          /* a row a track: its name, its pattern's steps, muted or not */
+{
+    uint32_t t, st;
+    const sect_t *c = &song.sect[(seq_playing ? seq_sect : edit_sect) % NSECT];
+    cv_begin(240, 64, C_PANEL);
+    for (t = 0; t < 4u; t++) {
+        int32_t y = (int32_t)t * 16;
+        int muted = c->mute >> t & 1u, sel = t == sel_trk;
+        uint32_t bits = 0;
+        if (t == 0u) { const dpat_t *d = &DRUM_PATS[c->drums % NDPAT]; uint32_t l; for (l = 0; l < NDL; l++) bits |= d->lane[l]; }
+        else if (t == 1u) { for (st = 0; st < 16u; st++) if (BASS_PATS[song.bass_pat % NBPAT].s[st] % 4u) bits |= 1u << st; }
+        else if (t == 2u) { for (st = 0; st < 16u; st++) if (ARP_PATS[song.arp_pat % NAPAT].s[st] & 7u) bits |= 1u << st; }
+        else { bits = GATE_PATS[song.pad_gate % NGPAT].m; if (!bits) bits = 1u; }
+        if (sel) cv_rect(0, y, 4, 15, C_ACC);
+        cv_text(8, y - 1, &FONT_S, N_TRK[t], muted ? C_SLOT : sel ? C_SILK : C_LEG);
+        for (st = 0; st < 16u; st++) {
+            int32_t x = 64 + (int32_t)st * 11;
+            int lit = bits >> st & 1u, now = seq_playing && st == seq_step;
+            uint16_t col = muted ? C_SLOT : now ? C_SILK : lit ? (sel ? C_ACC : C_LCDT) : C_SLOT;
+            cv_rect(x, y + 3, 9, 10, (st & 3u) == 0u && !lit && !now ? C_LCDD : col);
+        }
+    }
+    cv_blit(0, 90);
+}
+static void home_knobs(void)                           /* the selected track's four knobs as dials */
 {
     uint32_t k;
     cv_begin(240, 64, C_PANEL);
     for (k = 0; k < 4u; k++) {
-        int32_t cx = 30 + 60 * (int32_t)k, cy = 17, r = 14, v = (int32_t)home_knob_val(k), a, pv;
-        int uni = knob_bank && k == 3u;
-        const char *lab = knob_bank ? (k < 2u ? N_AS_SHORT[perf.as_tgt[k] % NAS] : k == 2u ? "BAL" : "MORPH") : N_KN[k];
-        char vs[8];
+        int32_t cx = 30 + 60 * (int32_t)k, cy = 14, r = 11, v = (int32_t)home_knob_val(k), mx = (int32_t)home_knob_max(k), a, pv;
+        int uni = sel_trk == 0u || knob_bank == 2u || (knob_bank == 1u && k == 3u);
+        const char *lab = home_knob_label(k), *txt;
+        char vs[8], tb[4];
         uint32_t i = 0;
         int32_t n = uni ? v : v - 64;
-        pv = -135 + v * 270 / 127;                     /* the pointer, degrees from the top */
-        for (a = -135; a <= 135; a += 9) {             /* the ring: lit between the centre (or the left end) and the pointer */
-            uint32_t ph = (uint32_t)(a < 0 ? 360 + a : a) * 11930465u;   /* degrees as a phase */
+        pv = -135 + v * 270 / (mx ? mx : 1);
+        for (a = -135; a <= 135; a += 15) {
+            uint32_t ph = (uint32_t)(a < 0 ? 360 + a : a) * 11930465u;
             int32_t x = cx + ((sine_i(ph) * r) >> 15), y = cy - ((sine_i(ph + 0x40000000u) * r) >> 15);
             int lit = uni ? a <= pv : (pv >= 0 ? a >= 0 && a <= pv : a <= 0 && a >= pv);
             cv_rect(x, y, 2, 2, lit ? C_ACC : C_SLOT);
         }
         {
             uint32_t ph = (uint32_t)(pv < 0 ? 360 + pv : pv) * 11930465u;
-            int32_t x = cx + ((sine_i(ph) * (r - 4)) >> 15), y = cy - ((sine_i(ph + 0x40000000u) * (r - 4)) >> 15);
-            cv_line(cx, cy, x, y, C_SILK);
-            cv_rect(cx - 1, cy - 1, 3, 3, C_SILK);
+            cv_line(cx, cy, cx + ((sine_i(ph) * (r - 3)) >> 15), cy - ((sine_i(ph + 0x40000000u) * (r - 3)) >> 15), C_SILK);
         }
-        if (n < 0) { vs[i++] = '-'; n = -n; } else if (!uni && n > 0) vs[i++] = '+';
-        if (n >= 100) vs[i++] = (char)('0' + n / 100);
-        if (n >= 10) vs[i++] = (char)('0' + n / 10 % 10);
-        vs[i++] = (char)('0' + n % 10); vs[i] = 0;
-        cv_text(cx - (text_w(&FONT_S, vs) >> 1), 32, &FONT_S, vs, C_SILK);
-        cv_text(cx - (text_w(&FONT_S, lab) >> 1), 48, &FONT_S, lab, knob_bank ? CAP[CY] : C_LEG);
+        txt = home_knob_text(k, tb);
+        if (!txt) {
+            if (n < 0) { vs[i++] = '-'; n = -n; } else if (!uni && n > 0) vs[i++] = '+';
+            if (n >= 100) vs[i++] = (char)('0' + n / 100);
+            if (n >= 10) vs[i++] = (char)('0' + n / 10 % 10);
+            vs[i++] = (char)('0' + n % 10); vs[i] = 0; txt = vs;
+        }
+        { int32_t w = text_w(&FONT_S, txt); cv_text(w > 58 ? cx - 29 : cx - (w >> 1), 27, &FONT_S, txt, C_SILK); }
+        { int32_t w = text_w(&FONT_S, lab); cv_text(w > 58 ? cx - 29 : cx - (w >> 1), 44, &FONT_S, lab, knob_bank && sel_trk ? CAP[CY] : C_LEG); }
     }
-    cv_blit(0, 142);
-}
-static void home_layers(void)                          /* I <name> II <name>, a star on an edited layer */
-{
-    char s[40];
-    uint32_t ch, i = 0;
-    for (ch = 0; ch < NCH; ch++) {
-        const char *n = layer_name(ch);
-        uint32_t k = 0;
-        if (ch) { s[i++] = ' '; s[i++] = ' '; s[i++] = 'I'; }
-        s[i++] = 'I'; s[i++] = ' ';
-        while (*n && k < 10u) { s[i++] = *n++; k++; }
-        if (tone_edited(ch)) s[i++] = '*';
-    }
-    s[i] = 0;
-    text_box(0, 206, 240, s, C_LEG, 1);
+    cv_blit(0, 156);
 }
 static void home_update(int force)                     /* the parts whose content changed (all with force) */
 {
     uint32_t h[5], k;
-    h[0] = sig_mix(sig_mix(2166136261u, set.sound), (uint32_t)sound_edited());
-    h[1] = sig_mix(sig_mix(2166136261u, morph), scene_at);
-    h[2] = sig_mix(sig_mix(sig_mix(sig_mix(sig_mix(2166136261u, perf.arp_on | perf.arp_hold << 1 | (uint32_t)sustain << 2 | (uint32_t)arp_ext << 3),
-                                   perf.arp_type), perf.arp_oct), perf.arp_div), perf.arp_bpm);
-    h[3] = sig_mix(2166136261u, knob_bank | perf.as_tgt[0] << 1 | perf.as_tgt[1] << 6);
-    for (k = 0; k < NKN; k++) h[3] = sig_mix(h[3], perf.kn[k]);
-    h[3] = sig_mix(h[3], morph);
-    h[4] = sig_mix(sig_mix(sig_mix(2166136261u, set.tone[0] | set.tone[1] << 8), (uint32_t)tone_edited(0) | (uint32_t)tone_edited(1) << 1), set.sound);
-    if (force || h[0] != home_sig[0]) home_lcd();
-    if (force || h[1] != home_sig[1]) home_scenes();
-    if (force || h[2] != home_sig[2]) home_arp();
-    if (force || h[3] != home_sig[3]) home_knobs();
-    if (force || h[4] != home_sig[4]) home_layers();
+    const sect_t *c = &song.sect[(seq_playing ? seq_sect : edit_sect) % NSECT];
+    h[0] = sig_mix(sig_mix(sig_mix(sig_mix(2166136261u, seq_playing), seq_playing ? seq_sect : edit_sect), seq_bar * 4u + seq_step / 4u), song.bpm | c->scene << 8);
+    h[1] = sig_mix(sig_mix(sig_mix(2166136261u, sel_trk), trk_sound[edit_trk]), (uint32_t)sound_edited() | c->drums << 1);
+    h[2] = sig_mix(sig_mix(2166136261u, seq_playing ? seq_bar : 0xFFu), song.root | song.scale << 4 | c->bars << 5);
+    for (k = 0; k < NBARS; k++) h[2] = sig_mix(h[2], c->chord[k]);
+    h[3] = sig_mix(sig_mix(sig_mix(2166136261u, seq_playing ? seq_step : 0xFFu), c->mute | sel_trk << 4 | c->drums << 8),
+                   song.bass_pat | song.arp_pat << 4 | song.pad_gate << 8);
+    h[4] = sig_mix(2166136261u, knob_bank | sel_trk << 2 | perf.as_tgt[0] << 4 | perf.as_tgt[1] << 9);
+    for (k = 0; k < 4u; k++) h[4] = sig_mix(h[4], home_knob_val(k));
+    if (force || h[0] != home_sig[0]) home_head();
+    if (force || h[1] != home_sig[1]) home_lcd();
+    if (force || h[2] != home_sig[2]) home_chords();
+    if (force || h[3] != home_sig[3]) home_tracks();
+    if (force || h[4] != home_sig[4]) home_knobs();
     for (k = 0; k < 5u; k++) home_sig[k] = h[k];
 }
 static void draw_home(void) { home_update(0); }
@@ -946,8 +1028,8 @@ static void draw_page(uint32_t load)
 {
     uint32_t k;
     lcd_fill(0, 0, 240, 240, C_PANEL);
+    if (page == PG_HOME) { home_update(1); return; }   /* (HOME draws its own header: the song's place) */
     draw_header(load);
-    if (page == PG_HOME) { home_update(1); return; }
     for (k = 0; k < 4u; k++)
         draw_param(k);
 }
@@ -1230,14 +1312,61 @@ static void say(const char *m)
     tones_drawn = ~0u;
 }
 
+/* ---- the song and the three tracks' sounds, kept in the song's sector (a save when stopped and silent) */
+typedef struct { song_t song; patch_t pt[NTRKS]; perf_t pf[NTRKS]; uint8_t tone[NTRKS][2], sound[NTRKS]; } store_t;
+static store_t store;
+static void sel_set(uint32_t t)                        /* select a track: the pages and HOME's knobs follow */
+{
+    sel_trk = (uint8_t)(t % 4u);
+    if (sel_trk) edit_trk = (uint8_t)(sel_trk - 1u);
+    live_trk = sel_trk;
+}
+static void store_put(void)
+{
+    uint32_t k;
+    store.song = song;
+    for (k = 0; k < NTRKS; k++) {
+        store.pt[k] = patches[k]; store.pf[k] = perfs[k];
+        store.tone[k][0] = trk_tone[k][0]; store.tone[k][1] = trk_tone[k][1]; store.sound[k] = trk_sound[k];
+    }
+    song_save(&store, sizeof store);
+}
+static int store_get(void)
+{
+    uint32_t k;
+    if (song_load(&store, sizeof store) || !song_valid(&store.song)) return 0;
+    for (k = 0; k < NTRKS; k++)
+        if (!patch_valid(&store.pt[k]) || !perf_valid(&store.pf[k])) return 0;
+    song = store.song;
+    for (k = 0; k < NTRKS; k++) {
+        patches[k] = store.pt[k]; perfs[k] = store.pf[k];
+        trk_tone[k][0] = store.tone[k][0]; trk_tone[k][1] = store.tone[k][1]; trk_sound[k] = store.sound[k];
+        loadeds[k] = patches[k]; loaded_perfs[k] = perfs[k];
+    }
+    return 1;
+}
+static void tracks_demo(void)                          /* the demo song and its sounds: SEQ BASS, TRANCE ARP, TRANCE GATE */
+{
+    static const uint8_t SND[NTRKS] = {6, 1, 0};
+    uint32_t k, was = edit_trk;
+    song_demo();
+    for (k = 0; k < NTRKS; k++) {
+        edit_trk = (uint8_t)k;
+        patch = INIT_PATCH;
+        sound_load(SND[k]);
+        loaded = patch; loaded_perf = perf;
+    }
+    edit_trk = (uint8_t)was;
+}
+
 static void app_init(void)
 {
+    uint32_t k;
     if (settings_load(&set, sizeof set) || set.magic != SET_MAGIC || set.oct_plus2 > 4u || set.chan > 1u) {
         set.magic = SET_MAGIC;
         set.oct_plus2 = 2;
         set.chan = 0;
         set.midi_chan = 0;
-        set.expr = 1;
         set.pc_on = 1;
         set.nlearn = 0;
         set.aat_off = 0;
@@ -1247,17 +1376,16 @@ static void app_init(void)
         set.rib_range = 70; set.rib_return = 40; set.rib_hold = 0; set.rib_delay = 28;
         set.key_sense = 1; set.key_drive = 2; set.key_curve = 48; set.key_light = 99; set.key_at = 92; set.key_topvel = 100;
         set.expr = 0; set.scene_cc = 1;                 /* the mod wheel is the scene control; pressure stays the after touch */
-        patch = INIT_PATCH;
-        sound_load(0);
-        set.patch = patch; set.perf = perf;
     }
-    if (!patch_valid(&set.patch) || !perf_valid(&set.perf) || set.scene_cc > 119u) {   /* (another build's layout: a fresh panel) */
-        patch = INIT_PATCH; sound_load(0); set.patch = patch; set.perf = perf; set.scene_cc = 1;
+    if (set.scene_cc > 119u) set.scene_cc = 1;
+    for (k = 0; k < NV; k++) {                         /* each voice's track, by its number */
+        uint32_t t = 0;
+        while (t + 1u < NTRKS && k >= TRK_V0[t + 1u]) t++;
+        voices[k].trk = (uint8_t)t;
     }
-    patch = set.patch;
-    perf = set.perf;
-    loaded = patch; loaded_perf = perf;                /* (after a power-off the panel as kept is the reference) */
-    scene_at = 1;
+    if (!store_get()) tracks_demo();                   /* (a first power-on, or another build's layout: the demo) */
+    for (k = 0; k < NTRKS; k++) scene_ats[k] = 1;
+    sel_set(1u + TR_PAD);
     aat_on = !set.aat_off;
     tone_set = set.rolloff;
     sense_init(keys_analog_mask());
@@ -1266,6 +1394,28 @@ static void app_init(void)
     if (!bank_ok) { uint32_t i; for (i = 0; i < NUSER; i++) slot_at(i)->magic = 0; }
     lcd_fill(0, 0, 240, 240, C_PANEL);
     perf_apply();
+}
+
+/* once a main loop pass: the tempo and levels to the interrupt, the sections' scenes (BUILD: the morph over it) */
+static uint8_t last_sect = 0xFFu, last_prog = 0xFFu;
+static void multi_poll(void)
+{
+    uint32_t k, bpm = 40u + song.bpm;
+    const sect_t *c = &song.sect[seq_sect % NSECT];
+    seq_step_q8 = 169344000u / bpm;                    /* a 16th: 44100 x 60 / bpm / 4 frames, << 8 */
+    if (!clk_running) beat_ms = 60000u / bpm;          /* (the delay's and LFO's SYNC follow the song's tempo) */
+    for (k = 0; k < 4u; k++) trk_level[k] = song.level[k];
+    if (!seq_playing) { last_sect = 0xFFu; return; }
+    if (seq_sect != last_sect) {                       /* a new section: its scene on every track */
+        last_sect = seq_sect; last_prog = 0xFFu; edit_sect = seq_sect;
+        if (c->scene != SC_BUILD)
+            for (k = 0; k < NTRKS; k++) scene_morph_k(k, c->scene == SC_2 ? 127u : 0u);
+    }
+    if (c->scene == SC_BUILD) {                        /* BUILD: scene 1 to scene 2 over the section */
+        uint32_t len = (uint32_t)c->bars * 16u, pos = (uint32_t)seq_bar * 16u + seq_step, prog = pos * 127u / (len ? len : 1u);
+        if (prog != last_prog)
+            for (last_prog = (uint8_t)prog, k = 0; k < NTRKS; k++) scene_morph_k(k, prog);
+    }
 }
 
 static uint8_t keys_cfg_seen[6];                       /* the KEYS settings the scan was last set up for */
@@ -1296,7 +1446,7 @@ static void app_loop(void)
         if (down >> k & 1u) {
             if (home_held) {                           /* HOME + a key: a tone button; the lower eleven keys row I, the upper row II */
                 uint32_t row = k >= 16u ? 1u : 0u, pos = k >= 16u ? k - 16u : k;
-                if (pos < 11u) { tone_load(row, TONE_ROW[row][pos]); set.patch = patch; changed(); content_dirty = 1u; home_used = 1; say(TONE_NAMES[set.tone[row] % NTONE]); }
+                if (pos < 11u) { tone_load(row, TONE_ROW[row][pos]); changed(); content_dirty = 1u; home_used = 1; say(TONE_NAMES[trk_tone[edit_trk][row] % NTONE]); }
                 held[k] = 255;
                 continue;
             }
@@ -1342,7 +1492,10 @@ static void app_loop(void)
     if (b & (1u << BTN_ARP)) page = page >= PG_ARP && page < PG_RND ? page + 1u : PG_ARP;
     if (b & (1u << BTN_GLO)) page = page >= PG_MAIN && page < PG_KEYS2 ? page + 1u : PG_MAIN;
     if (b & (1u << BTN_SEL)) {                         /* HOME: the knob bank; elsewhere the layer */
-        if (page == PG_HOME) { knob_bank ^= 1u; say(knob_bank ? "KNOBS: ASSIGN BAL MORPH" : "KNOBS: CUT RESO ATK REL"); }
+        if (page == PG_HOME) {                         /* (DRUMS have one bank) */
+            static const char *const KB[3] = {"KNOBS: CUT RESO ATK REL", "KNOBS: ASSIGN BAL MORPH", "KNOBS: PATTERN OCT LVL PLAY"};
+            if (sel_trk) { knob_bank = (uint8_t)((knob_bank + 1u) % 3u); say(KB[knob_bank]); }
+        }
         else { set.chan ^= 1u; changed(); content_dirty = 1u; }
     }
     {                                                  /* SCENE 1 (ENV), SCENE 2 (LFO); SAVE held: store */
@@ -1355,12 +1508,8 @@ static void app_loop(void)
                 changed();
             }
     }
-    if (b & (1u << BTN_PLAY)) arp_switch(!perf.arp_on);   /* the arpeggiator */
-    if (b & (1u << BTN_SEQ)) {                          /* HOLD: the arpeggiator's latch, else the sustain latch */
-        if (perf.arp_on) { perf.arp_hold ^= 1u; if (!perf.arp_hold) arp_release_unheld(); changed(); say(perf.arp_hold ? "ARP HOLD ON" : "ARP HOLD OFF"); }
-        else { sustain_set(!sustain); say(sustain ? "HOLD ON" : "HOLD OFF"); }
-        if (page == PG_ARP2) content_dirty = 1u;
-    }
+    if (b & (1u << BTN_PLAY)) seq_play_req = seq_playing ? 2u : 1u;   /* the song: start (from its first section), stop */
+    if (b & (1u << BTN_SEQ)) page = page >= PG_SONG && page < PG_MIX ? page + 1u : PG_SONG;   /* SONG SECTION CHORDS MIX */
     if ((b & (1u << BTN_OCT_DOWN) && fm1_in.buttons >> BTN_OCT_UP & 1u) || (b & (1u << BTN_OCT_UP) && fm1_in.buttons >> BTN_OCT_DOWN & 1u)) {
         all_notes_off(); say("ALL NOTES OFF");          /* OCT- with OCT+: panic */
     }
@@ -1380,14 +1529,11 @@ static void app_loop(void)
     }
     rib_tick_ms = fm1_ms;
     if ((n = fm1_enc_take(ENC_ALGORITHM)) != 0) {     /* on HOME the category PRESETS browses; elsewhere the group's pages, either way */
-        if (page == PG_HOME) {
-            uint32_t i, cnt = 0, j = 0;
-            char m[24];
-            cat_sel = (uint8_t)(((int32_t)cat_sel + n + NCAT * 4) % NCAT);
-            for (i = 0; i < NSOUND + NUSER; i++) cnt += cat_match(i) != 0;
-            while (N_CAT[cat_sel][j]) { m[j] = N_CAT[cat_sel][j]; j++; }
-            m[j++] = ' '; if (cnt >= 100u) m[j++] = (char)('0' + cnt / 100u); if (cnt >= 10u) m[j++] = (char)('0' + cnt / 10u % 10u); m[j++] = (char)('0' + cnt % 10u); m[j] = 0;
-            say(m);
+        if (page == PG_HOME) {                         /* HOME: the track (DRUMS BASS ARP PAD) */
+            sel_set((uint32_t)(((int32_t)sel_trk + n + 400) % 4));
+            if (!sel_trk) knob_bank = 0;
+            say(N_TRK[sel_trk]);
+            content_dirty = 1u;
         } else {
             uint32_t first = PAGE_GROUP[page][0], cnt = PAGE_GROUP[page][1];
             page = first + (uint32_t)(((int32_t)(page - first) + n + (int32_t)cnt * 4) % (int32_t)cnt);
@@ -1400,7 +1546,7 @@ static void app_loop(void)
             save_arm = (uint32_t)(((int32_t)save_arm - 1 + n + (int32_t)NUSER * 4) % (int32_t)NUSER) + 1u;
             say(sound_name(NSOUND + save_arm - 1u, nb));
         } else {                                       /* the next sound of the category, |n| steps along */
-            uint32_t i = set.sound, k, steps = (uint32_t)(n < 0 ? -n : n), found = 0;
+            uint32_t i = trk_sound[edit_trk], k, steps = (uint32_t)(n < 0 ? -n : n), found = 0;
             int32_t d = n < 0 ? -1 : 1;
             for (k = 0; k < total * steps; k++) {
                 i = (uint32_t)(((int32_t)i + d + (int32_t)total) % (int32_t)total);
@@ -1408,8 +1554,8 @@ static void app_loop(void)
             }
             if (found) {
                 sound_or_slot_load(i);
-                set.sound = (uint8_t)i;
-                set.patch = patch; changed(); content_dirty = 1u;
+                trk_sound[edit_trk] = (uint8_t)i;
+                changed(); content_dirty = 1u;
                 say(sound_name(i, nb));
             }
         }
@@ -1417,8 +1563,8 @@ static void app_loop(void)
     if (b & (1u << BTN_SAVE)) {                       /* SAVE: arm, then confirm into the slot picked on ALGO */
         char nb[8];
         if (!save_arm) {
-            uint32_t i = set.sound >= NSOUND ? set.sound - NSOUND : 0;
-            while (i < NUSER && slot_used(i) && set.sound < NSOUND) i++;   /* a fresh sound: the first free slot */
+            uint32_t i = trk_sound[edit_trk] >= NSOUND ? trk_sound[edit_trk] - NSOUND : 0;
+            while (i < NUSER && slot_used(i) && trk_sound[edit_trk] < NSOUND) i++;   /* a fresh sound: the first free slot */
             save_arm = (i < NUSER ? i : 0) + 1u;
             say(sound_name(NSOUND + save_arm - 1u, nb));
         } else {
@@ -1439,9 +1585,11 @@ static void app_loop(void)
             uint8_t *p;
             int32_t v;
             if (!d->name) continue;
-            if (page == PG_HOME && !learn_arm) {       /* HOME: the performance's knobs, two a detent */
-                uint32_t kk = knob_bank ? (k == 3u ? NKN : KN_AS1 + k) : k;
-                knob_set(kk, (uint32_t)clamp((int32_t)home_knob_val(k) + n * 2, 0, 127), 1);
+            if (page == PG_HOME && !learn_arm) {       /* HOME: the selected track's knobs */
+                uint32_t mx = home_knob_max(k);
+                int32_t v = clamp((int32_t)home_knob_val(k) + n * (mx >= 100u ? 2 : 1), 0, (int32_t)mx);
+                if (sel_trk == 0u || knob_bank == 2u) home_knob_set(k, (uint32_t)v);
+                else knob_set(knob_bank ? (k == 3u ? NKN : KN_AS1 + k) : k, (uint32_t)v, 1);
                 continue;
             }
             if (learn_arm && (d->global < 2u || d->global == 4u)) {   /* learning: this is the parameter; now the CC */
@@ -1457,7 +1605,7 @@ static void app_loop(void)
             v = clamp((int32_t)*p + n * (d->max >= 100u && d->kind != K_BPM ? 2 : 1), 0, d->max);   /* (a 0..127 knob: two a detent; the tempo one) */
             if (p == &set.nlearn) { if (n < 0 && set.nlearn) { set.nlearn = 0; changed(); say("LEARNS CLEARED"); draw_param(k); } continue; }
             if (v != *p) {
-                *p = (uint8_t)v; cc_latched[k] = 0; if (p == &rnd.roll) roll(); set.patch = patch; changed();
+                *p = (uint8_t)v; cc_latched[k] = 0; if (p == &rnd.roll) roll(); changed();
                 if (p == &perf.arp_hold && !v) arp_release_unheld();
                 if (p == &set.aat_off) aat_on = !set.aat_off;
                 if (page == PG_VCO && k == 1u) content_dirty = 1u;   /* WAVE: PW / PWM may have become RATIO / INDEX */
@@ -1480,7 +1628,7 @@ static void app_loop(void)
         else if (m == 0xE0u) bend256 = (((int32_t)d2 << 7 | d1) - 8192) >> 4;   /* +-2 semitones */
         else if (m == 0xC0u && set.pc_on) {                              /* program change: a sound or a user preset */
             char nb[8];
-            if (d1 < NSOUND + NUSER) { sound_or_slot_load(d1); set.sound = d1; set.patch = patch; changed(); content_dirty = 1u; say(sound_name(d1, nb)); }
+            if (d1 < NSOUND + NUSER) { sound_or_slot_load(d1); trk_sound[edit_trk] = d1; changed(); content_dirty = 1u; say(sound_name(d1, nb)); }
         } else if (m == 0xB0u) {
             uint8_t *tgt = 0;
             if (learn_arm >= 2u && d1 != 120u && d1 != 123u) {   /* bind this CC to the knob chosen */
@@ -1502,11 +1650,11 @@ static void app_loop(void)
                 if (set.learn[k].cc == d1) {
                     const pdesc_t *d = &PAGES[set.learn[k].page % NPAGE].p[set.learn[k].knob & 3u];
                     uint8_t *q;
-                    if (!d->name || d->global == 2u || d->global == 3u) break;
+                    if (!d->name || d->global == 2u || d->global == 3u || d->global >= 5u) break;
                     q = d->global == 4u ? (uint8_t *)&perf + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
                     if (d->global == 4u && d->off < NKN) scene_at = 0;   /* (a knob turned by a learned CC) */
                     *q = (uint8_t)(d->max == 127u ? d2 : (d2 * (d->max + 1u)) >> 7);
-                    set.patch = patch; changed(); tones_drawn = ~0u;
+                    changed(); tones_drawn = ~0u;
                     if (page == set.learn[k].page) midi_redraw |= 1u << (set.learn[k].knob & 3u);
                     break;
                 }
@@ -1527,7 +1675,8 @@ static void app_loop(void)
                 if (!d->name) continue;
                 if (page == PG_HOME) {                                  /* HOME: the bank's knobs, as turned */
                     uint32_t kk = knob_bank ? (d1 == 83u ? NKN : KN_AS1 + d1 - 80u) : d1 - 80u;
-                    knob_set(kk, d2, 0);
+                    if (sel_trk == 0u || knob_bank == 2u) home_knob_set(d1 - 80u, d2 * (home_knob_max(d1 - 80u) + 1u) >> 7);
+                    else knob_set(kk, d2, 0);
                     continue;
                 }
                 tgt = param_ptr(d);
@@ -1544,7 +1693,7 @@ static void app_loop(void)
                 cc_last[j] = (uint8_t)v;
                 *tgt = (uint8_t)v;
                 if (tgt == &rnd.roll) roll();
-                set.patch = patch; changed(); midi_redraw |= 1u << (d1 - 80u);
+                changed(); midi_redraw |= 1u << (d1 - 80u);
                 continue;
             }
             case 5: tgt = &patch.porta; break;
@@ -1562,7 +1711,7 @@ static void app_loop(void)
             default: continue;
             }
             if (tgt) *tgt = d2;
-            set.patch = patch; changed();
+            changed();
             midi_redraw |= 15u;                         /* redrawn once after the drain, not per CC (a turned knob is a stream) */
         }
     }
@@ -1591,8 +1740,8 @@ static void app_loop(void)
     if (home_held) {                                   /* HOME held: the keys as the two rows of tone buttons */
         lit = 0;
         for (k = 0; k < 11u; k++) {
-            if (TONE_ROW[0][k] == set.tone[0]) lit |= 1u << k;
-            if (TONE_ROW[1][k] == set.tone[1]) lit |= 1u << (k + 16u);
+            if (TONE_ROW[0][k] == trk_tone[edit_trk][0]) lit |= 1u << k;
+            if (TONE_ROW[1][k] == trk_tone[edit_trk][1]) lit |= 1u << (k + 16u);
         }
     }
     for (k = 0; k < 27u; k++)
@@ -1606,8 +1755,8 @@ static void app_loop(void)
     fm1_led_key(BTN_LFO, scene_at == 2u || (!scene_at && morph >= 64u));
     fm1_led_key(BTN_FX, page >= PG_RING && page <= PG_PHASER);
     fm1_led_key(BTN_ARP, page >= PG_ARP && page <= PG_RND);
-    fm1_led_key(BTN_PLAY, perf.arp_on && (arp_ns || !arp_n || (fm1_ms & 256u)));   /* the arpeggiator: lit, a step's flicker */
-    fm1_led_key(BTN_SEQ, perf.arp_on ? perf.arp_hold : sustain);
+    fm1_led_key(BTN_PLAY, seq_playing && (seq_step & 3u) != 3u);   /* the song: lit, a blink a beat */
+    fm1_led_key(BTN_SEQ, page >= PG_SONG && page <= PG_MIX);
     fm1_led_key(BTN_GLO, page >= PG_MAIN && page <= PG_KEYS2);
     fm1_led_key(BTN_SAVE, save_arm != 0);
     fm1_led_key(BTN_REC, learn_arm != 0);
@@ -1646,8 +1795,8 @@ static void app_loop(void)
             meter_hold[0] -= meter_hold[0] >> 3;        /* the hold falls off */
         }
     }
-    k = (uint32_t)(oct() + 2) | nv << 3 | (uint32_t)set.tone[0] << 8 | (uint32_t)set.tone[1] << 13 | tone_edited(0) << 18 | tone_edited(1) << 19
-      | (uint32_t)sound_edited() << 20 | (uint32_t)set.sound << 21;
+    k = (uint32_t)(oct() + 2) | nv << 3 | (uint32_t)trk_tone[edit_trk][0] << 8 | (uint32_t)trk_tone[edit_trk][1] << 13 | tone_edited(0) << 18 | tone_edited(1) << 19
+      | (uint32_t)sound_edited() << 20 | (uint32_t)trk_sound[edit_trk] << 21;
     if ((int32_t)(said_until - fm1_ms) > 0) k |= 1u << 29;
     if (save_arm) k |= 1u << 30;
     if (k != status_drawn || tones_drawn == ~0u) {
@@ -1656,10 +1805,11 @@ static void app_loop(void)
     }
 
     if (sounding || out_peak > 512) loud_ms = fm1_ms;
-    if (dirty && !sounding && fm1_ms - t_change > 2000u && fm1_ms - last_midi_ms > 1000u && fm1_ms - loud_ms > 500u) {   /* 2 s after the change, when silent (the tails too) and MIDI is quiet (an erase stalls everything for up to 400 ms) */
-        set.patch = patch; set.perf = perf;
+    if (dirty && !seq_playing && !sounding && fm1_ms - t_change > 2000u && fm1_ms - last_midi_ms > 1000u && fm1_ms - loud_ms > 500u) {   /* 2 s after the change, stopped and silent (the tails too), MIDI quiet (an erase stalls everything) */
         settings_save(&set, sizeof set);
+        store_put();                                   /* the song and the tracks' sounds */
         dirty = 0;
     }
+    multi_poll();
     perf_apply();                                      /* the render's panel: the panel with the knobs on it */
 }

@@ -8,7 +8,7 @@ index out of range that the host can show.
 import random, sys
 seed, ms = int(sys.argv[1]), int(sys.argv[2])
 r = random.Random(seed)
-t, lines, clock = 50, [], 0
+t, lines, clock = 50, ["40 btn 12"], 0
 held = set()
 while t < ms:
     k = r.random()

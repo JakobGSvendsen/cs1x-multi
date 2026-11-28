@@ -131,8 +131,11 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define BANK_AT 0x00098000u                     /* the user presets: one 4 KiB sector of the family's data area */
 #endif
 #define BANK_LEN 0x1000u
+#ifndef SONG_AT
+#define SONG_AT BANK_AT                         /* (an app with a second sector of its own defines it: Trancequilizer's song) */
+#endif
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_AT + 0x1000u) || \
-                             FL_IN(off, n, BANK_AT, BANK_AT + BANK_LEN))
+                             FL_IN(off, n, BANK_AT, BANK_AT + BANK_LEN) || FL_IN(off, n, SONG_AT, SONG_AT + 0x1000u))
 #include "fm1_flash.h"
 static uint8_t flash_ok;
 static int st_read(uint32_t off, void *dst, uint32_t n)
@@ -245,6 +248,17 @@ static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= 256 */
 
 /* ---- the user bank: BANK_LEN bytes the app lays out itself (its own magic per slot) */
 static int bank_load(void *p, uint32_t n) { return !flash_ok || n > BANK_LEN ? -1 : st_read(BANK_AT, p, n); }
+static int song_load(void *p, uint32_t n) { return !flash_ok || n > 0x1000u ? -1 : st_read(SONG_AT, p, n); }
+static int song_save(const void *p, uint32_t n)   /* the song's sector: erased, written (~50 ms, the sound stalled) */
+{
+    uint32_t took;
+    int rc;
+    if (!flash_ok || n > 0x1000u)
+        return -1;
+    if ((rc = fl_erase4k(SONG_AT, &took)) != 0)
+        return rc;
+    return fl_write(SONG_AT, p, n);
+}
 static int bank_save(const void *p, uint32_t n)   /* erases the sector: ~50 ms with the sound stalled */
 {
     uint32_t took;

@@ -42,10 +42,12 @@ static const char *const N_ARD[NARD] = {"1/4", "1/8", "1/8T", "1/16", "1/16T", "
 static const uint8_t ARD_PULSES[NARD] = {24, 12, 8, 6, 4, 3};      /* MIDI clock pulses (24 a quarter note) a step */
 static const char *const N_LAYERS[4] = {"NONE", "I", "II", "I+II"};
 
-static perf_t perf;               /* the performance now: the main loop's */
-static uint8_t morph;             /* the scene control: 0 = scene 1 .. 127 = scene 2 (not kept: a loaded performance
-                                   * starts at its knobs) */
-static uint8_t scene_at;          /* the scene the knobs were last set from: 1, 2, or 0 (turned, or morphed between) */
+static perf_t perfs[NTRKS];       /* each synth track's performance: the main loop's */
+static uint8_t morphs[NTRKS];     /* the scene control: 0 = scene 1 .. 127 = scene 2 */
+static uint8_t scene_ats[NTRKS];  /* the scene the knobs were last set from: 1, 2, or 0 (turned, or morphed between) */
+#define perf perfs[edit_trk]      /* (the edited track's) */
+#define morph morphs[edit_trk]
+#define scene_at scene_ats[edit_trk]
 
 static const perf_t PERF_INIT = {
     {64, 64, 64, 64, 64, 64, 64},
@@ -105,14 +107,15 @@ static void assign_apply(patch_t *q, uint32_t tgt, int32_t d, uint32_t layers)
 }
 /* the render's panel: the panel with the knobs on it. Only the bytes that differ are written (the render may be
  * reading them now: each byte is then the old value or the new one) */
-static void perf_apply(void)
+static void perf_apply_k(uint32_t k)
 {
-    patch_t q = patch;
-    uint8_t *dst = (uint8_t *)&vp;
+    patch_t q = patches[k];
+    const perf_t *pf = &perfs[k];
+    uint8_t *dst = (uint8_t *)&vpt[k];
     const uint8_t *src = (const uint8_t *)&q;
-    uint32_t ch, i, lay = perf.layers;
-    int32_t cut = (int32_t)perf.kn[KN_CUT] - 64, res = (int32_t)perf.kn[KN_RES] - 64;
-    int32_t atk = (int32_t)perf.kn[KN_ATK] - 64, rel = (int32_t)perf.kn[KN_REL] - 64;
+    uint32_t ch, i, lay = pf->layers;
+    int32_t cut = (int32_t)pf->kn[KN_CUT] - 64, res = (int32_t)pf->kn[KN_RES] - 64;
+    int32_t atk = (int32_t)pf->kn[KN_ATK] - 64, rel = (int32_t)pf->kn[KN_REL] - 64;
     for (ch = 0; ch < NCH; ch++) {
         chan_patch_t *c = &q.ch[ch];
         if (!(lay >> ch & 1u)) continue;
@@ -121,24 +124,27 @@ static void perf_apply(void)
         c->v_a = offs(c->v_a, atk, 127); c->f_a = offs(c->f_a, atk, 127);
         c->v_r = offs(c->v_r, rel, 127); c->f_r = offs(c->f_r, rel, 127);
     }
-    assign_apply(&q, perf.as_tgt[0], (int32_t)perf.kn[KN_AS1] - 64, lay);
-    assign_apply(&q, perf.as_tgt[1], (int32_t)perf.kn[KN_AS2] - 64, lay);
-    q.mix = offs(q.mix, (int32_t)perf.kn[KN_BAL] - 64, 127);
+    assign_apply(&q, pf->as_tgt[0], (int32_t)pf->kn[KN_AS1] - 64, lay);
+    assign_apply(&q, pf->as_tgt[1], (int32_t)pf->kn[KN_AS2] - 64, lay);
+    q.mix = offs(q.mix, (int32_t)pf->kn[KN_BAL] - 64, 127);
     for (i = 0; i < sizeof q; i++)
         if (dst[i] != src[i]) dst[i] = src[i];
 }
+static void perf_apply(void) { uint32_t k; for (k = 0; k < NTRKS; k++) perf_apply_k(k); }
 
-/* the scene control: the knobs on the straight line from scene 1 (0) to scene 2 (127) */
-static void scene_morph(uint32_t m)
+/* the scene control: track k's knobs on the straight line from scene 1 (0) to scene 2 (127) */
+static void scene_morph_k(uint32_t k, uint32_t m)
 {
-    uint32_t k;
-    morph = (uint8_t)(m > 127u ? 127u : m);
-    for (k = 0; k < NKN; k++) {
-        int32_t a = perf.scene[0][k], b = perf.scene[1][k];
-        perf.kn[k] = (uint8_t)(a + ((b - a) * (int32_t)morph + (b > a ? 63 : -63)) / 127);
+    uint32_t i;
+    perf_t *pf = &perfs[k];
+    morphs[k] = (uint8_t)(m > 127u ? 127u : m);
+    for (i = 0; i < NKN; i++) {
+        int32_t a = pf->scene[0][i], b = pf->scene[1][i];
+        pf->kn[i] = (uint8_t)(a + ((b - a) * (int32_t)morphs[k] + (b > a ? 63 : -63)) / 127);
     }
-    scene_at = morph == 0u ? 1u : morph == 127u ? 2u : 0u;
+    scene_ats[k] = morphs[k] == 0u ? 1u : morphs[k] == 127u ? 2u : 0u;
 }
+static void scene_morph(uint32_t m) { scene_morph_k(edit_trk, m); }
 static void scene_recall(uint32_t s) { scene_morph(s ? 127u : 0u); }
 static void scene_store(uint32_t s)
 {

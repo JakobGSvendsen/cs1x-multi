@@ -150,6 +150,10 @@ static uint8_t fake_bank[BANK_LEN];
 static uint32_t fake_bank_saves;
 static int bank_load(void *p, uint32_t n) { if (n > BANK_LEN) return -1; memcpy(p, fake_bank, n); return 0; }
 static int bank_save(const void *p, uint32_t n) { if (n > BANK_LEN) return -1; memcpy(fake_bank, p, n); fake_bank_saves++; return 0; }
+static uint8_t fake_song[0x1000];
+static uint32_t fake_song_saves;
+static int song_load(void *p, uint32_t n) { if (n > sizeof fake_song) return -1; memcpy(p, fake_song, n); return 0; }
+static int song_save(const void *p, uint32_t n) { if (n > sizeof fake_song) return -1; memcpy(fake_song, p, n); fake_song_saves++; return 0; }
 
 /* ---- meters for the host tests: the reverb lines' knee count, each stage's peak in the effects chain */
 static uint32_t rv_hot, dly_hot;

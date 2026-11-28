@@ -44,7 +44,7 @@ jobs:
           V="${GITHUB_REF_NAME#v}"
           ./build.sh --release "$V" 2>&1 | tee build.log
           ! grep -q "differs from AC79NN_SDK" build.log
-          ls build/cs1x-*.fwsc
+          ls build/trancequilizer-*.fwsc
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,6 +52,6 @@ jobs:
           V="${GITHUB_REF_NAME#v}"
           PRE=""
           case "$V" in 0.*|*beta*|*alpha*|*rc*) PRE="--prerelease";; esac
-          cd build && sha256sum cs1x-*.fwsc > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" cs1x-*.fwsc SHA256SUMS $PRE --title "CS-1X $V" \
-            --notes "CS-1X $V$([ -n "$PRE" ] && echo ' (beta)'): see the README. Install with python3 tools/fm1_install.py cs1x-$V.fwsc, or from the FM-1 Firmware Hub. Custom firmware, at your own risk: hold OCT- at power-on for the USB rescue."
+          cd build && sha256sum trancequilizer-*.fwsc > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" trancequilizer-*.fwsc SHA256SUMS $PRE --title "Trancequilizer $V" \
+            --notes "Trancequilizer $V$([ -n "$PRE" ] && echo ' (beta)'): see the README. Install with python3 tools/fm1_install.py trancequilizer-$V.fwsc, or from the FM-1 Firmware Hub. Custom firmware, at your own risk: hold OCT- at power-on for the USB rescue."

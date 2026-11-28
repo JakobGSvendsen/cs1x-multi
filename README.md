@@ -1,3 +1,41 @@
+# Trancequilizer
+
+A trance groovebox for the M-VAVE FM-1, built on [CS-1X](https://github.com/JakobGSvendsen/cs1x) (itself a fork of
+[CS-1](https://github.com/twochannels/CS-1)). Four tracks follow one chord lane, so a whole track comes from a few
+choices: the chords, the sections, and a pattern a track. It starts with a demo song: press **PLAY**.
+
+**Beta.** Not yet tested on a real FM-1.
+
+## The tracks
+
+| Track | What | Voices |
+| --- | --- | --- |
+| DRUMS | synthesized kick, snare, clap, closed and open hat (no samples); the kick ducks the synths (DUCK) | its own |
+| BASS | a CS-1X performance on the chord's root: OFFBEAT, ROLLING, GALLOP, OCTAVES, PUMP 8TH, ROOT-5TH, LONG | 1 |
+| ARP | a CS-1X performance over the chord's notes: UP 16, 1-5-8, GALLOP, BROKEN, 3 OVER 4, OCT JUMP, DOWN 16, PLUCK 8TH | 2 |
+| PAD | a CS-1X performance playing the chord, held or gated: HOLD, 16THS, 8THS, TRANCE 1/2, OFFBEAT, STUTTER | 5 |
+
+## Playing it
+
+| | |
+| --- | --- |
+| PLAY | the song from its first section; again: stop |
+| ALGO (on HOME) | the track: DRUMS, BASS, ARP, PAD (the keys play it; on DRUMS: C kick, D snare, E clap, F closed hat, G open hat) |
+| KNOB 1..4 (on HOME) | DRUMS: PATTERN (this section's), LEVEL, DUCK, KICK. A synth track: CUTOFF RESO ATTACK RELEASE; SEL: ASSIGN 1, ASSIGN 2, BALANCE, MORPH; SEL again: PATTERN, OCTAVE, LEVEL, PLAY (on / mute in this section) |
+| SEQ | SONG (tempo, key, scale, sections), SECTION (which, its bars, its scene: 1, 2 or BUILD, its drum pattern), CHORDS (bars 1-4, 5-8), MIX |
+| PRESETS | the selected track's sound (CS-1X's 26 performances, CS-1's sounds, the user slots) |
+| ENV / LFO, EDIT, ARP, FX, GLO | as CS-1X, on the selected synth track |
+
+A section's scene: **1** or **2** sets every track's knobs to that scene; **BUILD** morphs them from scene 1 to scene 2
+over the section (the filters open), and the BUILD drum pattern's snare goes from 4ths to 8ths to 16ths.
+
+The demo: 138 BPM, A minor, Am F C G: INTRO, BUILD, DROP, BREAK, BUILD, DROP. The song and the tracks' sounds are kept
+in their own flash sector (0x9A000) when stopped and silent.
+
+Identity `FM-1_9641XY`; a tag `vX.Y` builds `trancequilizer-X.Y.fwsc` as a GitHub release.
+
+---
+
 # CS-1X
 
 A fork of [CS-1](https://github.com/twochannels/CS-1) for the M-VAVE FM-1 that plays like a late-90s dual-layer

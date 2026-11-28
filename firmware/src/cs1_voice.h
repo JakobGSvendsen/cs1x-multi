@@ -69,6 +69,7 @@ typedef struct {
     int32_t hp_key, lp_key;       /* the cutoff and damping the coefficients were made for: a held note skips the divide */
 } chan_state_t;
 typedef struct {
+    uint8_t trk;                        /* its track (TR_*): fixed by its number (TRK_V0) */
     volatile uint8_t note, vel, gate;   /* the main loop's: the note, its velocity, held (0: released) */
     volatile uint8_t at;                /* the main loop's: the pressure on it (after touch), 0..127 */
     volatile uint16_t at_eff;           /* the render's: the pressure in effect (the key's or the auto curve's), Q15 */
@@ -87,9 +88,19 @@ typedef struct {
     chan_state_t c[NCH];
 } voice_t;
 
-static patch_t patch;                   /* the panel: the main loop's (pages, presets, MIDI) */
-static patch_t vp;                      /* what the render plays: the panel with the performance's knob offsets on it
-                                         * (perf_apply in the main loop, a byte at a time, as the panel was before) */
+/* Trancequilizer: three synth tracks, each a CS-1X performance with its own panel, on its own voices (a fixed share
+ * of the eight: BASS 0, ARP 1..2, PAD 3..7); the drums (cs1x_multi.h) have voices of their own */
+#define NTRKS 3u
+enum { TR_BASS = 0, TR_ARP, TR_PAD };
+static const uint8_t TRK_V0[NTRKS] = {0, 1, 3}, TRK_VN[NTRKS] = {1, 2, 5};
+static patch_t patches[NTRKS];          /* the panels: the main loop's (pages, presets, MIDI) */
+static patch_t vpt[NTRKS];              /* what the render plays: each panel with its performance's knobs on it
+                                         * (perf_apply in the main loop, a byte at a time) */
+static uint8_t edit_trk = TR_PAD;       /* the main loop's: the synth track the pages and the HOME knobs edit */
+static const patch_t *rcur = &vpt[TR_PAD];   /* the render's: the track it renders now (the effects: PAD's) */
+static uint8_t rtrk = TR_PAD;           /* .. its number */
+#define patch patches[edit_trk]
+#define vp (*rcur)
 static voice_t voices[NV];
 static volatile int32_t bend256;        /* pitch bend, 1/256 semitone (the main loop's) */
 static volatile int32_t tune256;        /* master TUNE and TRANS, 1/256 semitone (the main loop's: the MAIN page) */
@@ -105,8 +116,7 @@ static int32_t tone_s1, tone_s2;
 static volatile uint32_t sync_dly;      /* the delay's time from the MIDI clock, in frames (the main loop's) */
 static volatile uint32_t sync_lfo;      /* the sub oscillator's phase step a tick from the MIDI clock */
 static volatile uint32_t lfo_reset;     /* counts up on MIDI start: the sub oscillator restarts its cycle */
-static uint32_t lfo_reset_seen;
-static int32_t last256 = 60 * 256;      /* the main loop's: the last note played (where a voice that never played glides from) */
+static uint32_t lfo_reset_seen[NTRKS];
 
 /* ---- the block's shared modulation, computed by CPU0 before the voices render (read-only after) */
 static int32_t g_lfo[NTICK];            /* the sub oscillator, Q15, a tick each */
@@ -114,8 +124,8 @@ static int32_t g_pwm[NCH][NTICK];       /* each channel's PWM triangle, Q15 */
 static int16_t g_noise[HALF_FRAMES];    /* white noise, Q15 */
 static int32_t g_mix[2][HALF_FRAMES];   /* each core's voices, mono */
 static int32_t g_at;                    /* the most pressure on any sounding voice, 0..127 */
-static uint32_t lfo_ph, pwm_ph[NCH], noise_st = 0x12345678u;
-static int32_t lfo_sh;                  /* the NOISE function's level: a new random one each cycle, at SPEED */
+static uint32_t lfo_phs[NTRKS], pwm_phs[NTRKS][NCH], noise_st = 0x12345678u;
+static int32_t lfo_shs[NTRKS];          /* the NOISE function's level: a new random one each cycle, at SPEED */
 
 static int32_t lfo_shape(uint32_t ph, uint32_t wave)
 {
@@ -129,25 +139,29 @@ static int32_t lfo_shape(uint32_t ph, uint32_t wave)
     }
 }
 
-static void block_prepare(void)
+static void block_prepare(uint32_t k)                 /* track k's sub oscillator and PWM triangles (cur: its panel) */
 {
     uint32_t t, i, ch, spd;
-    rib256 += (rib_target256 - rib256) >> 2;        /* the ribbon glides between detents */
+    uint32_t *lfo_ph = &lfo_phs[k];
     g_at = 0;
-    for (i = 0; i < NV; i++)
+    for (i = TRK_V0[k]; i < TRK_V0[k] + TRK_VN[k]; i++)
         if (voices[i].active && (voices[i].at_eff >> 8) > g_at) g_at = voices[i].at_eff >> 8;
     spd = vp.lfo_spd + ((127u - vp.lfo_spd) * (uint32_t)g_at * vp.at_spd >> 14);   /* AFTER SPEED */
-    if (lfo_reset != lfo_reset_seen) { lfo_reset_seen = lfo_reset; lfo_ph = 0; }
+    if (lfo_reset != lfo_reset_seen[k]) { lfo_reset_seen[k] = lfo_reset; *lfo_ph = 0; }
     for (t = 0; t < NTICK; t++) {
-        uint32_t was = lfo_ph;
-        lfo_ph += vp.lfo_sync ? sync_lfo : LFO_INC[spd > 127u ? 127u : spd];
-        if (lfo_ph < was) lfo_sh = (int32_t)(noise32(&noise_st) & 0xFFFEu) - 32767;   /* a cycle ended: a new level */
-        g_lfo[t] = vp.lfo_wave == LW_NOISE ? lfo_sh : lfo_shape(lfo_ph, vp.lfo_wave);
+        uint32_t was = *lfo_ph;
+        *lfo_ph += vp.lfo_sync ? sync_lfo : LFO_INC[spd > 127u ? 127u : spd];
+        if (*lfo_ph < was) lfo_shs[k] = (int32_t)(noise32(&noise_st) & 0xFFFEu) - 32767;   /* a cycle ended: a new level */
+        g_lfo[t] = vp.lfo_wave == LW_NOISE ? lfo_shs[k] : lfo_shape(*lfo_ph, vp.lfo_wave);
         for (ch = 0; ch < NCH; ch++) {
-            pwm_ph[ch] += LFO_INC[vp.ch[ch].pwm_spd];
-            g_pwm[ch][t] = lfo_shape(pwm_ph[ch], LW_TRI);
+            pwm_phs[k][ch] += LFO_INC[vp.ch[ch].pwm_spd];
+            g_pwm[ch][t] = lfo_shape(pwm_phs[k][ch], LW_TRI);
         }
     }
+}
+static void noise_prepare(void)
+{
+    uint32_t i;
     for (i = 0; i < HALF_FRAMES; i++)
         g_noise[i] = (int16_t)((int32_t)(noise32(&noise_st) >> 17) - 16384);
 }
@@ -347,7 +361,7 @@ static void voices_render(uint32_t first, uint32_t step, int32_t *mix)
     uint32_t v, ch, i;
     for (i = 0; i < HALF_FRAMES; i++)
         mix[i] = 0;
-    for (v = first; v < NV; v += step) {
+    for (v = TRK_V0[rtrk] + first; v < (uint32_t)(TRK_V0[rtrk] + TRK_VN[rtrk]); v += step) {   /* (the track's voices) */
         voice_t *w = &voices[v];
         uint32_t trig = w->trig, any = 0;
         int32_t target = (int32_t)w->note * 256 + tune256 + w->uni256 + bend256 + rib256 + (((w->drift >> 8) * (int32_t)vp.vintage) >> 7);
@@ -499,47 +513,61 @@ static int32_t g_st[2u * HALF_FRAMES];   /* the stereo sum through the effects *
 /* the reverb runs on the worker one block behind: its input is the last block's sum (rv_src), its output waits in
  * rv_wet for this block. 5.8 ms more pre-delay, and the plate's cost leaves CPU0. Without a worker it runs inline. */
 static int32_t rv_src[2u * HALF_FRAMES], rv_wet[2u * HALF_FRAMES];
-static void worker_render(void *ctx) { (void)ctx; voices_render(1, 2, g_mix[1]); fx_reverb(rv_src, rv_wet, HALF_FRAMES); }
+static void worker_render(void *ctx) { voices_render(1, 2, g_mix[1]); if (ctx) fx_reverb(rv_src, rv_wet, HALF_FRAMES); }
 static uint32_t audio_cycles;             /* ticks the last block took (the UI's load meter) */
 static volatile int32_t out_peak;         /* the last block's output peak (after the master knee) */
+static int32_t tm[NTRKS][HALF_FRAMES];    /* each synth track's voices, mono, at its level */
+static int32_t g_drum[HALF_FRAMES];       /* the drums, mono */
+static int32_t g_duck[NTICK];             /* the sidechain: the synths' gain a tick, Q15 (the kick pushes it down) */
+static volatile uint8_t trk_level[4] = {110, 100, 100, 100};   /* the song's: DRUMS BASS ARP PAD, 0..127 */
+static void seq_block(void);              /* cs1x_multi.h: the sequencer, the queued notes, a block */
+static void drums_render(int32_t *d, int32_t *duck);   /* cs1x_multi.h: the drum voices and the duck */
 
 static void voices_block(int32_t *out, uint32_t n)
 {
-    uint32_t i, t0 = fm1_ticks();
-    int32_t vol = vp.volume * 258;
-    int submitted;
+    uint32_t i, k, t0 = fm1_ticks();
+    int submitted = 0;
     (void)n;
-    block_prepare();
-    submitted = audio_worker_submit(worker_render, 0);
-    voices_render(0, submitted ? 2u : 1u, g_mix[0]);
-    if (submitted) {
-        audio_worker_join();
+    seq_block();                                    /* notes for this block (steps, keys, MIDI) */
+    rib256 += (rib_target256 - rib256) >> 2;        /* the ribbon glides between detents */
+    noise_prepare();
+    for (k = 0; k < NTRKS; k++) {                   /* each track: CPU1 its odd voices, CPU0 the even (the last one
+                                                     * also the reverb of the block before, as CS-1 had it) */
+        int32_t vol = (int32_t)vpt[k].volume * trk_level[k + 1u];   /* 0..16129: x1.22 of a quarter at 100, 100 */
+        rcur = &vpt[k]; rtrk = (uint8_t)k;
+        block_prepare(k);
+        submitted = audio_worker_submit(worker_render, k == NTRKS - 1u ? (void *)1 : 0);
+        voices_render(0, submitted ? 2u : 1u, g_mix[0]);
+        if (submitted) {
+            audio_worker_join();
+            for (i = 0; i < HALF_FRAMES; i++)
+                g_mix[0][i] += g_mix[1][i];
+        }
         for (i = 0; i < HALF_FRAMES; i++)
-            g_mix[0][i] += g_mix[1][i];
+            tm[k][i] = ((g_mix[0][i] >> 3) * vol) >> 12;   /* (no overflow: eight voices stay under 2^19) */
     }
+    rcur = &vpt[TR_PAD]; rtrk = TR_PAD;              /* the effects: PAD's panel */
+    drums_render(g_drum, g_duck);
     if (tone_set)
         svf_coef(&tone_c, 135 * 16 - (int32_t)tone_set * 6, 4551);   /* MIDI 135 - 0.375 a unit, Q 0.9 */
-    for (i = 0; i < HALF_FRAMES; i++) {
-        int32_t x = g_mix[0][i] >> 2, lp, hp;
+    for (i = 0; i < HALF_FRAMES; i++) {             /* ARP and PAD through the effects; BASS and the drums dry */
+        int32_t x = tm[TR_ARP][i] + tm[TR_PAD][i], lp, hp;
         if (tone_set) { svf_step(&tone_c, x, &tone_s1, &tone_s2, &lp, &hp); x = lp; }
-        { int32_t y = ((x - dc_x) << 6) + dc_y - leak10(dc_y); dc_x = x; dc_y = y; x = y >> 6; }   /* a DC blocker, ~7 Hz: the filters' integer states park a few LSB off zero */
+        { int32_t y = ((x - dc_x) << 6) + dc_y - leak10(dc_y); dc_x = x; dc_y = y; x = y >> 6; }   /* a DC blocker, ~7 Hz */
 #ifndef MASTER_KNEE
 #define MASTER_KNEE 16000
 #endif
 #ifndef DRY_KNEE
 #define DRY_KNEE 14000
 #endif
-        g_mix[0][i] = mulq15(soft_knee(x, DRY_KNEE), vol);   /* the dry sum: -7 dBFS, the TONE roll-off and a knee */
+        g_mix[0][i] = soft_knee(x, DRY_KNEE);
         g_st[2u * i] = g_st[2u * i + 1u] = 0;
     }
-    ring_mod(g_mix[0], HALF_FRAMES);                /* after the knee: the sum of eight voices would overflow its products */
+    ring_mod(g_mix[0], HALF_FRAMES);
     fx_drive(g_mix[0], HALF_FRAMES);
-    dbg_meter(0, g_mix[0], HALF_FRAMES);
     chorus(g_mix[0], g_st, HALF_FRAMES);
-    dbg_meter(1, g_st, 2u * HALF_FRAMES);
     fx_delay(g_st, HALF_FRAMES);
     fx_phaser(g_st, HALF_FRAMES);
-    dbg_meter(2, g_st, 2u * HALF_FRAMES);
     if (submitted) {                                /* the worker made this block's wet from the last block's sum */
         for (i = 0; i < 2u * HALF_FRAMES; i++) { rv_src[i] = g_st[i]; g_st[i] += rv_wet[i]; }
     } else {
@@ -547,64 +575,66 @@ static void voices_block(int32_t *out, uint32_t n)
         for (i = 0; i < 2u * HALF_FRAMES; i++) g_st[i] += rv_wet[i];
     }
     fx_eq(g_st, HALF_FRAMES);
-    dbg_meter(3, g_st, 2u * HALF_FRAMES);
     {
         int32_t pk = 0;
-        for (i = 0; i < 2u * HALF_FRAMES; i++) {
-            int32_t o = soft_knee(g_st[i], MASTER_KNEE), a = o < 0 ? -o : o;   /* the master knee: linear to -6 dBFS, never past 32383 */
-            out[i] += o;
-            if (a > pk) pk = a;
+        for (i = 0; i < HALF_FRAMES; i++) {         /* the synths ducked by the kick, the bass centred, then the drums */
+            int32_t d = g_duck[i / CTL], b = soft_knee(tm[TR_BASS][i], DRY_KNEE), dr = g_drum[i], c;
+            for (c = 0; c < 2; c++) {
+                int32_t o = soft_knee(mulq15(g_st[2u * i + (uint32_t)c] + b, d) + dr, MASTER_KNEE), a = o < 0 ? -o : o;
+                out[2u * i + (uint32_t)c] += o;
+                if (a > pk) pk = a;
+            }
         }
-        out_peak = pk;                              /* the block's peak, for the screen's meter */
+        out_peak = pk;
     }
     audio_cycles = fm1_ticks() - t0;
 }
 
 /* ---- the main loop's side: notes */
 static uint32_t voice_ages;
-static void voice_take(uint32_t note, uint32_t vel, int32_t uni)   /* one voice for the note (two with UNISON, uni apart) */
+static int32_t last256s[NTRKS] = {48 * 256, 60 * 256, 60 * 256};   /* each track's last note (a glide's start) */
+/* the audio ISR's (cs1x_multi.h seq_block: the sequencer, and the notes the keys and MIDI queue): a voice of track k */
+static void voice_on_t(uint32_t k, uint32_t note, uint32_t vel)
 {
-    uint32_t v, pick = 0, best = 0xFFFFFFFFu;
-    for (v = 0; v < NV; v++) {                         /* the same note, else a free voice, else the oldest released one, else the oldest held */
-        voice_t *w = &voices[v];                       /* (gate counts as busy: a note taken this loop pass has not rendered yet) */
-        uint32_t score = w->note == note && w->gate && w->uni256 == uni ? 0u : w->gate ? 0xC0000000u + w->age : w->active ? 0x80000000u + w->age : w->age;
+    uint32_t v, pick = TRK_V0[k], best = 0xFFFFFFFFu;
+    if (note > 127u || k >= NTRKS) return;
+    for (v = TRK_V0[k]; v < (uint32_t)(TRK_V0[k] + TRK_VN[k]); v++) {   /* the same note, a free one, the oldest released, the oldest */
+        voice_t *w = &voices[v];
+        uint32_t score = w->note == note && w->gate ? 0u : w->gate ? 0xC0000000u + w->age : w->active ? 0x80000000u + w->age : w->age;
         if (score < best) { best = score; pick = v; }
     }
-    voices[pick].from256 = voices[pick].seen ? (int32_t)voices[pick].note * 256 : last256;   /* (before the note changes) */
-    voices[pick].uni256 = uni;
+    voices[pick].trk = (uint8_t)k;
+    voices[pick].from256 = voices[pick].seen ? (int32_t)voices[pick].note * 256 : last256s[k];
+    voices[pick].uni256 = 0;
     voices[pick].note = (uint8_t)note;
     voices[pick].vel = (uint8_t)(vel > 127u ? 127u : vel);
     voices[pick].age = ++voice_ages;
     voices[pick].at = 0;
     if (!voices[pick].drift_rng) voices[pick].drift_rng = 0x9E3779B9u * (pick + 1u);
-    last256 = (int32_t)note * 256;
+    last256s[k] = (int32_t)note * 256;
     voices[pick].gate = 1;
-    voices[pick].trig++;                               /* last: the render starts the note on seeing it */
-}
-static void voice_on(uint32_t note, uint32_t vel)
-{
-    if (note > 127u) return;
-    if (vp.unison) {                                /* UNISON: two voices, a little flat and a little sharp of the note */
-        int32_t d = ((int32_t)vp.unison * 64) / 127;
-        voice_take(note, vel, -d);
-        voice_take(note, vel, d);
-    } else
-        voice_take(note, vel, 0);
+    voices[pick].trig++;
     rm_trig++;
 }
-static void voices_pressure(int32_t note, uint32_t at)   /* note < 0: every voice (channel pressure) */
+static void voice_off_t(uint32_t k, uint32_t note)
 {
     uint32_t v;
-    for (v = 0; v < NV; v++)
-        if (note < 0 || (voices[v].note == (uint32_t)note && voices[v].gate))
-            voices[v].at = (uint8_t)at;
-}
-static void voice_off(uint32_t note)
-{
-    uint32_t v;
-    for (v = 0; v < NV; v++)
+    for (v = TRK_V0[k % NTRKS]; v < (uint32_t)(TRK_V0[k % NTRKS] + TRK_VN[k % NTRKS]); v++)
         if (voices[v].note == note && voices[v].gate)
             voices[v].gate = 0;
+}
+static void voices_off_t(uint32_t k)                  /* every note of track k */
+{
+    uint32_t v;
+    for (v = TRK_V0[k % NTRKS]; v < (uint32_t)(TRK_V0[k % NTRKS] + TRK_VN[k % NTRKS]); v++)
+        voices[v].gate = 0;
+}
+static void voices_pressure(int32_t note, uint32_t at)   /* note < 0: every voice of the edited track (channel pressure) */
+{
+    uint32_t v;
+    for (v = TRK_V0[edit_trk]; v < (uint32_t)(TRK_V0[edit_trk] + TRK_VN[edit_trk]); v++)
+        if (note < 0 || (voices[v].note == (uint32_t)note && voices[v].gate))
+            voices[v].at = (uint8_t)at;
 }
 static uint32_t voices_sounding(void)                  /* bit v: voice v sounds */
 {

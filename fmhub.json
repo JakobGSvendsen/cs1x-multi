@@ -1,7 +1,9 @@
 {
-  "what": "A late-90s performance synth for the FM-1, on CS-1's voice: two layers a note, knobs for cutoff, resonance, attack and release, two scenes with a morph on the mod wheel, a clock-synced arpeggiator, an FM wave, and 26 performances for trance, house and rave. Beta.",
+  "what": "A trance groovebox for the FM-1: drums, bass, arp and pad that all follow one chord lane, sections that build and drop, the kick pumping the synths, picked patterns instead of programming. Built on CS-1X (two-layer voice, scenes). Starts with a demo song: press PLAY. Beta.",
   "author": "Jakob G. Svendsen",
-  "kinds": ["synth"],
+  "kinds": [
+    "groove"
+  ],
   "image": "docs/card.png",
   "color": "#FF963C"
 }
