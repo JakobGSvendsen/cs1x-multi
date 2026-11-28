@@ -969,8 +969,8 @@ static void home_tracks(void)                          /* a row a track: its nam
         for (st = 0; st < 16u; st++) {
             int32_t x = 64 + (int32_t)st * 11;
             int lit = bits >> st & 1u, now = seq_playing && st == seq_step;
-            uint16_t col = muted ? C_SLOT : now ? C_SILK : lit ? (sel ? C_ACC : C_LCDT) : C_SLOT;
-            cv_rect(x, y + 3, 9, 10, (st & 3u) == 0u && !lit && !now ? C_LCDD : col);
+            uint16_t col = muted ? C_SLOT : now ? C_SILK : lit ? (sel ? C_ACC : RGB(52, 96, 134)) : C_SLOT;   /* (the others dimmer) */
+            cv_rect(x, y + 3, 9, 10, (st & 3u) == 0u && !lit && !now ? RGB(30, 48, 68) : col);
         }
     }
     cv_blit(0, 90);
@@ -1538,12 +1538,16 @@ static void app_loop(void)
     }
     rib_tick_ms = fm1_ms;
     if ((n = fm1_enc_take(ENC_ALGORITHM)) != 0) {     /* on HOME the category PRESETS browses; elsewhere the group's pages, either way */
-        if (page == PG_HOME) {                         /* HOME: the track (DRUMS BASS ARP PAD) */
-            sel_set((uint32_t)(((int32_t)sel_trk + n + 400) % 4));
+        static uint32_t trk_turn_ms;
+        if (page == PG_HOME && fm1_ms - trk_turn_ms < 60u) n = 0;   /* (one track a detent: the second count of a detent,
+                                                                    * or a bounce, within 60 ms is let go) */
+        if (page == PG_HOME && n) {                    /* HOME: the track (DRUMS BASS ARP PAD), one at a time */
+            trk_turn_ms = fm1_ms;
+            sel_set((uint32_t)(((int32_t)sel_trk + (n > 0 ? 1 : -1) + 400) % 4));
             knob_bank = 0;                             /* (a track: its CUTOFF on KNOB 1) */
             say(N_TRK[sel_trk]);
             content_dirty = 1u;
-        } else {
+        } else if (page != PG_HOME) {
             uint32_t first = PAGE_GROUP[page][0], cnt = PAGE_GROUP[page][1];
             page = first + (uint32_t)(((int32_t)(page - first) + n + (int32_t)cnt * 4) % (int32_t)cnt);
         }
