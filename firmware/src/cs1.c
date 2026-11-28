@@ -92,6 +92,7 @@ typedef struct {                                      /* what survives a power-o
 _Static_assert(sizeof(settings_t) <= 256, "the settings fit the platform's 256 bytes");
 static settings_t set;
 static uint8_t trk_tone[NTRKS][2], trk_sound[NTRKS];
+static uint8_t demo_req;                               /* SEQ > AUTOMATION > DEMO: turned on, the demo song loads */
 static uint8_t sel_trk = 1u + TR_PAD;                  /* the track selected: 0 DRUMS, 1 BASS, 2 ARP, 3 PAD */
 static void changed(void);
 static uint8_t trk_held;                               /* bit k: synth track k's knobs were turned in this section: the
@@ -181,7 +182,7 @@ static const page_t PAGES[NPAGE] = {
                 ST(key_curve, "CURVE", 127, K_NUM, CG, "SOFT", "HARD"), ST(key_light, "LIGHT", 127, K_NUM, CW, "HIGH", "LOW")}},
     {"KEYS 2", {ST(key_at, "SENSIT", 127, K_NUM, CG, "HIGH", "LOW"), ST(key_topvel, "TOP VEL", 127, K_NUM, CW, "127", "1"), NONE, NONE}},
     {"SONG",   {SG(bpm, "TEMPO", 200, K_BPM, CK, "240", "40"), SG(root, "KEY", 11, K_ROOT, CW, "B", "C"),
-                SG(scale, "SCALE", 1, K_SCALE, CK, "MAJ", "MIN"), SG(nsect, "SECTNS", NSECT, K_NUM, CW, "8", "1")}},
+                SG(scale, "SCALE", 3, K_SCALE, CK, "", ""), SG(nsect, "SECTNS", NSECT, K_NUM, CW, "8", "1")}},
     {"SECTION", {{"SECT", 0, NSECT - 1u, K_PLUS1, 7, CW, "8", "1"}, SC(bars, "BARS", NBARS, K_NUM, CW, "8", "1"),
                  SC(scene, "SCENE", 2, K_SCN3, CK, "", ""), SC(drums, "DRUMS", NDPAT - 1u, K_DPAT, CK, "", "")}},
     {"CHORDS", {SC(chord[0], "BAR 1", 6, K_CHORD, CG, "", ""), SC(chord[1], "BAR 2", 6, K_CHORD, CG, "", ""),
@@ -190,7 +191,7 @@ static const page_t PAGES[NPAGE] = {
                   SC(chord[6], "BAR 7", 6, K_CHORD, CG, "", ""), SC(chord[7], "BAR 8", 6, K_CHORD, CG, "", "")}},
     {"MIX",    {SG(level[0], "DRUMS", 127, K_NUM, CS, "10", "0"), SG(level[1], "BASS", 127, K_NUM, CS, "10", "0"),
                 SG(level[2], "ARP", 127, K_NUM, CS, "10", "0"), SG(level[3], "PAD", 127, K_NUM, CS, "10", "0")}},
-    {"AUTOMATION", {ST(override, "OVERRIDE", 1, K_ONOFF, CR, "", ""), NONE, NONE, NONE}},
+    {"AUTOMATION", {ST(override, "OVERRIDE", 1, K_ONOFF, CR, "", ""), NONE, NONE, {"DEMO", 0, 1, K_ONOFF, 8, CR, "LOAD", ""}}},
 };
 /* the pages a button cycles through, for the "2/4" in the header: {first, count} by page */
 static const uint8_t PAGE_GROUP[NPAGE][2] = {
@@ -482,7 +483,7 @@ static int patch_valid(const patch_t *p)            /* every byte a knob could h
 static int slot_used(uint32_t i) { return slot_at(i)->magic == SLOT_MAGIC && patch_valid(&slot_at(i)->pt) && perf_valid(&slot_at(i)->pf); }
 static uint8_t *param_ptr(const pdesc_t *d)
 {
-    return d->global == 7 ? &edit_sect : d->global == 6 ? (uint8_t *)&song.sect[edit_sect % NSECT] + d->off :
+    return d->global == 8 ? &demo_req : d->global == 7 ? &edit_sect : d->global == 6 ? (uint8_t *)&song.sect[edit_sect % NSECT] + d->off :
            d->global == 5 ? (uint8_t *)&song + d->off : d->global == 4 ? (uint8_t *)&perf + d->off : d->global == 3 ? (uint8_t *)&rnd + d->off : d->global == 2 ? (uint8_t *)&set + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
 }
 #define TONE_OWN 255u                                 /* trk_tone[edit_trk]: the layer is the performance's own, not one of the tones */
@@ -705,7 +706,7 @@ static void fmt_value(const pdesc_t *d, uint32_t v, char *s)   /* up to 6 charac
     case K_ARPT: src = N_ARPT[v >= NARPT ? NARPT - 1u : v]; break;
     case K_CHORD: { static char cb[8]; chord_name(v % 7u, cb); src = cb; break; }
     case K_ROOT: src = N_NOTE[v % 12u]; break;
-    case K_SCALE: src = v ? "MAJ" : "MIN"; break;
+    case K_SCALE: { static const char *const SN[4] = {"MIN", "MAJ", "PHRYG", "HARM"}; src = SN[v & 3u]; break; }
     case K_SCN3: src = v == 0u ? "1" : v == 1u ? "2" : "BUILD"; break;
     case K_DPAT: src = DRUM_PATS[v % NDPAT].name; break;
     case K_PLUS1: n += 1; break;
@@ -1355,15 +1356,19 @@ static int store_get(void)
     }
     return 1;
 }
-static void tracks_demo(void)                          /* the demo song and its sounds: SEQ BASS, TRANCE ARP, TRANCE GATE */
+static void tracks_demo(void)                          /* the demo song and its sounds: SEQ BASS, ACID LINE, WARM PAD, darker */
 {
-    static const uint8_t SND[NTRKS] = {6, 1, 0};
+    static const uint8_t SND[NTRKS] = {6, 5, 17};
+    static const int8_t CUT1[NTRKS] = {-18, -14, -28}, CUT2[NTRKS] = {4, 18, 0};   /* scene 1 dark, scene 2 a little open */
     uint32_t k, was = edit_trk;
     song_demo();
     for (k = 0; k < NTRKS; k++) {
         edit_trk = (uint8_t)k;
         patch = INIT_PATCH;
         sound_load(SND[k]);
+        perf.scene[0][KN_CUT] = (uint8_t)(64 + CUT1[k]); perf.scene[1][KN_CUT] = (uint8_t)(64 + CUT2[k]);
+        perf.scene[1][KN_RES] = (uint8_t)(k == TR_ARP ? 80 : 64);   /* (the acid squelches more at the top) */
+        scene_morph_k(k, 0);
         loaded = patch; loaded_perf = perf;
     }
     edit_trk = (uint8_t)was;
@@ -1631,6 +1636,9 @@ static void app_loop(void)
                 *p = (uint8_t)v; cc_latched[k] = 0; if (p == &rnd.roll) roll(); changed();
                 if (p == &perf.arp_hold && !v) arp_release_unheld();
                 if (p == &set.aat_off) aat_on = !set.aat_off;
+                if (p == &demo_req && v) {             /* the demo again (the song and the three sounds: the user's song goes) */
+                    seq_play_req = 2u; all_notes_off(); tracks_demo(); demo_req = 0; say("DEMO LOADED"); content_dirty = 1u;
+                }
                 if (page == PG_VCO && k == 1u) content_dirty = 1u;   /* WAVE: PW / PWM may have become RATIO / INDEX */
                 if (page == PG_HOME) draw_home(); else draw_param(k); tones_drawn = ~0u; if (page_has_drawing()) draw_shape();
             }
@@ -1673,7 +1681,7 @@ static void app_loop(void)
                 if (set.learn[k].cc == d1) {
                     const pdesc_t *d = &PAGES[set.learn[k].page % NPAGE].p[set.learn[k].knob & 3u];
                     uint8_t *q;
-                    if (!d->name || d->global == 2u || d->global == 3u || d->global >= 5u) break;
+                    if (!d->name || d->global == 2u || d->global == 3u || d->global >= 5u) break;   /* (not the song's, nor DEMO) */
                     q = d->global == 4u ? (uint8_t *)&perf + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
                     if (d->global == 4u && d->off < NKN) scene_at = 0;   /* (a knob turned by a learned CC) */
                     *q = (uint8_t)(d->max == 127u ? d2 : (d2 * (d->max + 1u)) >> 7);

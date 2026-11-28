@@ -32,7 +32,7 @@ typedef struct {
 typedef struct {
     uint8_t magic, ver;
     uint8_t bpm;                  /* less 40: 40..240 */
-    uint8_t root, scale;          /* the key: C = 0 .. B = 11; 0 minor, 1 major */
+    uint8_t root, scale;          /* the key: C = 0 .. B = 11; 0 minor, 1 major, 2 phrygian, 3 harmonic minor */
     uint8_t nsect;                /* sections in the song, 1..NSECT */
     uint8_t bass_pat, arp_pat, pad_gate;   /* the patterns */
     uint8_t bass_oct, arp_oct, pad_oct;    /* octaves (2 = as written) */
@@ -102,12 +102,13 @@ static const gpat_t GATE_PATS[] = {
 #define NGPAT (sizeof GATE_PATS / sizeof GATE_PATS[0])
 
 /* ---- the key: a degree's chord, its notes */
-static const uint8_t SCALES[2][7] = {{0, 2, 3, 5, 7, 8, 10}, {0, 2, 4, 5, 7, 9, 11}};
+static const uint8_t SCALES[4][7] = {{0, 2, 3, 5, 7, 8, 10}, {0, 2, 4, 5, 7, 9, 11},   /* MIN, MAJ */
+                                     {0, 1, 3, 5, 7, 8, 10}, {0, 2, 3, 5, 7, 8, 11}};   /* PHRYG (psytrance's), HARM (harmonic minor) */
 static const char *const N_NOTE[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 static int32_t deg_note(uint32_t deg, uint32_t i)       /* the i-th note (0 root, 1 third, 2 fifth) of degree deg's
                                                           * triad, in semitones above the key's root */
 {
-    const uint8_t *sc = SCALES[song.scale & 1u];
+    const uint8_t *sc = SCALES[song.scale & 3u];
     uint32_t d = deg % 7u + 2u * i;
     return (int32_t)sc[d % 7u] + 12 * (int32_t)(d / 7u);
 }
@@ -123,33 +124,34 @@ static void chord_name(uint32_t deg, char *b)           /* "Am", "F", "G" */
     b[i] = 0;
 }
 
-/* ---- the demo song: 138 BPM in A minor, Am F C G; INTRO, BUILD, DROP, BREAK, BUILD, DROP */
+/* ---- the demo song: dark progressive psytrance. 140 BPM in F# phrygian (i, bII, bVI, bvii): a rolling bass from the
+ * start, an acid line galloping over it, a dark pad; INTRO, BUILD, DROP, BREAK, BUILD, DROP */
 static void song_demo(void)
 {
     static const sect_t S[6] = {
-        {8, SC_1, 0x0A, 1, {0, 5, 2, 6, 0, 5, 2, 6}},     /* INTRO: kick and hats, the arp filtered */
-        {8, SC_BUILD, 0x02, DP_BUILD, {0, 5, 2, 6, 0, 5, 2, 6}},   /* BUILD: the snare roll, the filters open */
-        {8, SC_2, 0x00, 0, {0, 5, 2, 6, 0, 5, 2, 6}},     /* DROP: everything */
-        {8, SC_1, 0x03, 7, {5, 2, 6, 0, 5, 2, 6, 4}},     /* BREAK: the pad and the arp alone */
-        {4, SC_BUILD, 0x02, DP_BUILD, {0, 5, 2, 6, 0, 0, 0, 0}},
-        {8, SC_2, 0x00, 3, {0, 5, 2, 6, 0, 5, 2, 6}},     /* DROP 2: the hats driving */
+        {8, SC_1, 0x0C, 1, {0, 0, 0, 1, 0, 0, 0, 1}},     /* INTRO: kick, hats, the rolling bass */
+        {8, SC_BUILD, 0x08, DP_BUILD, {0, 0, 0, 1, 0, 0, 5, 6}},   /* BUILD: the acid comes in, the snare roll, the filters open */
+        {8, SC_2, 0x00, 3, {0, 0, 0, 1, 0, 0, 5, 1}},     /* DROP: everything, the hats driving */
+        {8, SC_1, 0x03, 7, {0, 5, 6, 0, 0, 5, 1, 0}},     /* BREAK: the pad and the acid alone */
+        {4, SC_BUILD, 0x02, DP_BUILD, {0, 0, 1, 1, 0, 0, 0, 0}},
+        {8, SC_2, 0x00, 0, {0, 0, 0, 1, 0, 0, 5, 6}},     /* DROP 2 */
     };
     uint32_t i;
     for (i = 0; i < sizeof song; i++) ((uint8_t *)&song)[i] = 0;
     song.magic = SONG_MAGIC; song.ver = SONG_VER;
-    song.bpm = 138 - 40; song.root = 9; song.scale = 0;
+    song.bpm = 140 - 40; song.root = 6; song.scale = 2;   /* F# phrygian */
     song.nsect = 6;
-    song.bass_pat = 1; song.arp_pat = 0; song.pad_gate = 3;   /* ROLLING, UP 16, TRANCE 1 */
-    song.bass_oct = 2; song.arp_oct = 2; song.pad_oct = 2;
-    song.duck = 90; song.kick_decay = 64; song.swing = 0; song.spare[0] = 1;
-    song.level[0] = 112; song.level[1] = 104; song.level[2] = 92; song.level[3] = 96;
+    song.bass_pat = 1; song.arp_pat = 2; song.pad_gate = 0;   /* ROLLING, GALLOP, HOLD */
+    song.bass_oct = 2; song.arp_oct = 1; song.pad_oct = 1;
+    song.duck = 104; song.kick_decay = 52; song.swing = 0; song.spare[0] = 1;
+    song.level[0] = 116; song.level[1] = 108; song.level[2] = 84; song.level[3] = 78;
     for (i = 0; i < 6u; i++) song.sect[i] = S[i];
     for (; i < NSECT; i++) song.sect[i] = S[2];
 }
 static int song_valid(const song_t *s)
 {
     uint32_t i, b;
-    if (s->magic != SONG_MAGIC || s->ver != SONG_VER || s->bpm > 200u || s->root > 11u || s->scale > 1u ||
+    if (s->magic != SONG_MAGIC || s->ver != SONG_VER || s->bpm > 200u || s->root > 11u || s->scale > 3u ||
         !s->nsect || s->nsect > NSECT || s->bass_pat >= NBPAT || s->arp_pat >= NAPAT || s->pad_gate >= NGPAT ||
         s->bass_oct > 4u || s->arp_oct > 4u || s->pad_oct > 4u || s->duck > 127u || s->kick_decay > 127u || s->swing > 127u)
         return 0;
@@ -371,7 +373,7 @@ static void drums_render(int32_t *d, int32_t *duck)
                 }
                 if (v->amp < (1 << 14)) v->amp = 0;
                 a = mulq15(v->amp >> 15, v->vel);
-                d[i] += mulq15(clamp(x, -32767, 32767), a) >> (l == DL_CH || l == DL_OH ? 2 : 0);
+                d[i] += mulq15(clamp(x, -32767, 32767), a) >> (l == DL_CH || l == DL_OH ? 3 : 0);
                 v->t++;
             }
             continue;
@@ -406,7 +408,7 @@ static void drums_render(int32_t *d, int32_t *duck)
             }
             if (v->amp < (1 << 14)) v->amp = 0;
             a = mulq15(v->amp >> 15, v->vel);
-            d[i] += mulq15(clamp(x, -32767, 32767), a) >> (l == DL_CH || l == DL_OH ? 2 : 0);
+            d[i] += mulq15(clamp(x, -32767, 32767), a) >> (l == DL_CH || l == DL_OH ? 3 : 0);
             v->t++;
         }
     }
