@@ -29,6 +29,10 @@ choices: the chords, the sections, and a pattern a track. It starts with a demo 
 A section's scene: **1** or **2** sets every track's knobs to that scene; **BUILD** morphs them from scene 1 to scene 2
 over the section (the filters open), and the BUILD drum pattern's snare goes from 4ths to 8ths to 16ths.
 
+Your hands win: a track whose knobs you turn is left alone by the section's scene until the next section starts.
+SEQ > AUTOMATION > **OVERRIDE ON** stops the sections moving the knobs at all (the snare roll still builds). HOME and a
+new track always come back to the first knob bank: KNOB 1 is CUTOFF.
+
 The demo: 138 BPM, A minor, Am F C G: INTRO, BUILD, DROP, BREAK, BUILD, DROP. The song and the tracks' sounds are kept
 in their own flash sector (0x9A000) when stopped and silent.
 

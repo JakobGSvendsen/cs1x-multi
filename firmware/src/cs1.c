@@ -86,13 +86,17 @@ typedef struct {                                      /* what survives a power-o
     uint8_t rolloff;                                 /* TONE: the fixed roll-off above the filters (0 = off, 100 = the CS-80 V's) */
     uint8_t tune, trans, vel_curve;                  /* MAIN: master tune (64 = A440, +-98 cents), transpose (24 = none, +-24 semitones); MODES: the MIDI velocity curve (64 linear) */
     uint8_t scene_cc;                                /* SCENE: the CC that morphs scene 1 to scene 2 (0 = none) */
+    uint8_t override;                                /* OVERRIDE: the sections never move the knobs (1), or do (0) */
     struct { uint8_t cc, page, knob; } learn[16];
 } settings_t;
 _Static_assert(sizeof(settings_t) <= 256, "the settings fit the platform's 256 bytes");
 static settings_t set;
 static uint8_t trk_tone[NTRKS][2], trk_sound[NTRKS];
 static uint8_t sel_trk = 1u + TR_PAD;                  /* the track selected: 0 DRUMS, 1 BASS, 2 ARP, 3 PAD */
-static void changed(void);   /* each synth track's tones and its performance (its number) */
+static void changed(void);
+static uint8_t trk_held;                               /* bit k: synth track k's knobs were turned in this section: the
+                                                        * section's scene leaves them alone until the next one */
+   /* each synth track's tones and its performance (its number) */
 static uint8_t knob_bank;                             /* HOME's knobs: 0 CUTOFF RESO ATTACK RELEASE, 1 ASSIGN 1 ASSIGN 2 BALANCE MORPH */
 static uint8_t sustain, sus_held[128 / 8];             /* the pedal (or HOLD without the arpeggiator), and the notes released under it */
 
@@ -115,7 +119,7 @@ typedef struct { const char *name; uint8_t off, max, kind, global, color; const 
 #define NONE {0, 0, 0, 0, 0, 0, 0, 0}
 typedef struct { const char *title; pdesc_t p[4]; } page_t;
 enum { PG_HOME = 0, PG_VCO, PG_VCO2, PG_VCF, PG_FENV, PG_VENV, PG_VCA2, PG_TOUCH,
-       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_ARP, PG_ARP2, PG_SCN, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, PG_SONG, PG_SECT, PG_CHORD1, PG_CHORD2, PG_MIX, NPAGE };
+       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_ARP, PG_ARP2, PG_SCN, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, PG_SONG, PG_SECT, PG_CHORD1, PG_CHORD2, PG_MIX, PG_AUTOM, NPAGE };
 static const page_t PAGES[NPAGE] = {
     {"PERFORMANCE", {PF(kn[KN_CUT], "CUTOFF", 127, K_BIP, CG, "+", "-"), PF(kn[KN_RES], "RESO", 127, K_BIP, CR, "+", "-"),
                      PF(kn[KN_ATK], "ATTACK", 127, K_BIP, CK, "+", "-"), PF(kn[KN_REL], "RELEASE", 127, K_BIP, CY, "+", "-")}},
@@ -186,12 +190,13 @@ static const page_t PAGES[NPAGE] = {
                   SC(chord[6], "BAR 7", 6, K_CHORD, CG, "", ""), SC(chord[7], "BAR 8", 6, K_CHORD, CG, "", "")}},
     {"MIX",    {SG(level[0], "DRUMS", 127, K_NUM, CS, "10", "0"), SG(level[1], "BASS", 127, K_NUM, CS, "10", "0"),
                 SG(level[2], "ARP", 127, K_NUM, CS, "10", "0"), SG(level[3], "PAD", 127, K_NUM, CS, "10", "0")}},
+    {"AUTOMATION", {ST(override, "OVERRIDE", 1, K_ONOFF, CR, "", ""), NONE, NONE, NONE}},
 };
 /* the pages a button cycles through, for the "2/4" in the header: {first, count} by page */
 static const uint8_t PAGE_GROUP[NPAGE][2] = {
     {PG_HOME, 1}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11},
     {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8},
-    {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}, {PG_SONG, 5}};
+    {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_SONG, 6}, {PG_SONG, 6}, {PG_SONG, 6}, {PG_SONG, 6}, {PG_SONG, 6}, {PG_SONG, 6}};
 static const char *const N_FEET[6] = {"16'", "8'", "5.3'", "4'", "2.7'", "2'"};
 static const char *const N_WAVE[NWAVE] = {"SAW", "PULSE", "BOTH", "FM"};
 static const char *const N_LWAVE[6] = {"SINE", "TRI", "SAW", "SAW DN", "SQR", "NOISE"};
@@ -1240,11 +1245,13 @@ static const uint8_t KN_CC[NKN] = {74, 71, 73, 72, 16, 17, 18};   /* the knobs' 
 static void knob_set(uint32_t k, uint32_t v, int send)   /* a performance knob (k < NKN) or MORPH (k = NKN) */
 {
     if (k >= NKN) {
+        trk_held |= (uint8_t)(1u << edit_trk);
         scene_morph(v);
         if (send && set.scene_cc) midi_send(0xB0, set.scene_cc, morph);
     } else {
         perf.kn[k] = (uint8_t)(v > 127u ? 127u : v);
         scene_at = 0;
+        trk_held |= (uint8_t)(1u << edit_trk);          /* (the section's scene lets go of this track) */
         if (send) midi_send(0xB0, KN_CC[k], perf.kn[k]);
     }
     changed();
@@ -1375,7 +1382,7 @@ static void app_init(void)
         set.tune = 64; set.trans = 24; set.vel_curve = 64;
         set.rib_range = 70; set.rib_return = 40; set.rib_hold = 0; set.rib_delay = 28;
         set.key_sense = 1; set.key_drive = 2; set.key_curve = 48; set.key_light = 99; set.key_at = 92; set.key_topvel = 100;
-        set.expr = 0; set.scene_cc = 1;                 /* the mod wheel is the scene control; pressure stays the after touch */
+        set.expr = 0; set.scene_cc = 1; set.override = 0;                 /* the mod wheel is the scene control; pressure stays the after touch */
     }
     if (set.scene_cc > 119u) set.scene_cc = 1;
     for (k = 0; k < NV; k++) {                         /* each voice's track, by its number */
@@ -1407,14 +1414,16 @@ static void multi_poll(void)
     for (k = 0; k < 4u; k++) trk_level[k] = song.level[k];
     if (!seq_playing) { last_sect = 0xFFu; return; }
     if (seq_sect != last_sect) {                       /* a new section: its scene on every track */
-        last_sect = seq_sect; last_prog = 0xFFu; edit_sect = seq_sect;
-        if (c->scene != SC_BUILD)
+        last_sect = seq_sect; last_prog = 0xFFu; edit_sect = seq_sect; trk_held = 0;
+        if (c->scene != SC_BUILD && !set.override)
             for (k = 0; k < NTRKS; k++) scene_morph_k(k, c->scene == SC_2 ? 127u : 0u);
     }
-    if (c->scene == SC_BUILD) {                        /* BUILD: scene 1 to scene 2 over the section */
+    if (c->scene == SC_BUILD && !set.override) {       /* BUILD: scene 1 to scene 2 over the section (a track whose knobs
+                                                        * were turned: left alone) */
         uint32_t len = (uint32_t)c->bars * 16u, pos = (uint32_t)seq_bar * 16u + seq_step, prog = pos * 127u / (len ? len : 1u);
         if (prog != last_prog)
-            for (last_prog = (uint8_t)prog, k = 0; k < NTRKS; k++) scene_morph_k(k, prog);
+            for (last_prog = (uint8_t)prog, k = 0; k < NTRKS; k++)
+                if (!(trk_held >> k & 1u)) scene_morph_k(k, prog);
     }
 }
 
@@ -1486,7 +1495,7 @@ static void app_loop(void)
     b = fm1_input_edges(&rel);                         /* buttons pressed since the last call (bit = button id) */
     if (b & (1u << BTN_OCT_DOWN) && set.oct_plus2 > 0u) { set.oct_plus2--; changed(); }
     if (b & (1u << BTN_OCT_UP) && set.oct_plus2 < 4u) { set.oct_plus2++; changed(); }
-    if (b & (1u << BTN_HOME)) { home_used = 0; page = PG_HOME; }
+    if (b & (1u << BTN_HOME)) { home_used = 0; page = PG_HOME; knob_bank = 0; }   /* (HOME: KNOB 1 is CUTOFF again) */
     if (b & (1u << BTN_EDIT)) page = page >= PG_VCO && page < PG_AUTO ? page + 1u : PG_VCO;   /* the layer's pages and the sub oscillator's */
     if (b & (1u << BTN_FX)) page = page >= PG_RING && page < PG_PHASER ? page + 1u : PG_RING;   /* (PHASER is the group's last) */
     if (b & (1u << BTN_ARP)) page = page >= PG_ARP && page < PG_RND ? page + 1u : PG_ARP;
@@ -1509,7 +1518,7 @@ static void app_loop(void)
             }
     }
     if (b & (1u << BTN_PLAY)) seq_play_req = seq_playing ? 2u : 1u;   /* the song: start (from its first section), stop */
-    if (b & (1u << BTN_SEQ)) page = page >= PG_SONG && page < PG_MIX ? page + 1u : PG_SONG;   /* SONG SECTION CHORDS MIX */
+    if (b & (1u << BTN_SEQ)) page = page >= PG_SONG && page < PG_AUTOM ? page + 1u : PG_SONG;   /* SONG SECTION CHORDS MIX AUTOMATION */
     if ((b & (1u << BTN_OCT_DOWN) && fm1_in.buttons >> BTN_OCT_UP & 1u) || (b & (1u << BTN_OCT_UP) && fm1_in.buttons >> BTN_OCT_DOWN & 1u)) {
         all_notes_off(); say("ALL NOTES OFF");          /* OCT- with OCT+: panic */
     }
@@ -1531,7 +1540,7 @@ static void app_loop(void)
     if ((n = fm1_enc_take(ENC_ALGORITHM)) != 0) {     /* on HOME the category PRESETS browses; elsewhere the group's pages, either way */
         if (page == PG_HOME) {                         /* HOME: the track (DRUMS BASS ARP PAD) */
             sel_set((uint32_t)(((int32_t)sel_trk + n + 400) % 4));
-            if (!sel_trk) knob_bank = 0;
+            knob_bank = 0;                             /* (a track: its CUTOFF on KNOB 1) */
             say(N_TRK[sel_trk]);
             content_dirty = 1u;
         } else {
@@ -1756,7 +1765,7 @@ static void app_loop(void)
     fm1_led_key(BTN_FX, page >= PG_RING && page <= PG_PHASER);
     fm1_led_key(BTN_ARP, page >= PG_ARP && page <= PG_RND);
     fm1_led_key(BTN_PLAY, seq_playing && (seq_step & 3u) != 3u);   /* the song: lit, a blink a beat */
-    fm1_led_key(BTN_SEQ, page >= PG_SONG && page <= PG_MIX);
+    fm1_led_key(BTN_SEQ, page >= PG_SONG && page <= PG_AUTOM);
     fm1_led_key(BTN_GLO, page >= PG_MAIN && page <= PG_KEYS2);
     fm1_led_key(BTN_SAVE, save_arm != 0);
     fm1_led_key(BTN_REC, learn_arm != 0);
