@@ -551,6 +551,8 @@ static void sound_load(uint32_t i)
     patch.kb_bl = patch.kb_bh = patch.kb_ll = patch.kb_lh = 64;
     patch.unison = sd->unison;
     perf = sd->pf ? *sd->pf : PERF_INIT;              /* the knobs, the scenes, the arpeggiator */
+    perf.arp_on = 0; perf.arp_hold = 0;               /* (Trancequilizer: the song's patterns play the arps; the keys play
+                                                       * plain notes unless ARP > ARPEGGIO 2 turns the keys' one on) */
     morph = 0; scene_at = 1;
     for (ch = 0; ch < NCH; ch++) {
         if (sd->at_brill) patch.ch[ch].at_brill = sd->at_brill;
@@ -1232,7 +1234,8 @@ static void all_notes_off(void)
 {
     uint32_t k;
     sustain_set(0); arp_clear();
-    for (k = 0; k < 128u; k++) voice_off(k);
+    (void)k;
+    nq_put(0xFEu, 0, 0, 0);                            /* (one entry: the interrupt ends every synth track's notes) */
 }
 static void arp_switch(uint32_t on)                   /* PLAY: on or off, from a clean slate either way */
 {
@@ -1391,6 +1394,10 @@ static void app_init(void)
         voices[k].trk = (uint8_t)t;
     }
     if (!store_get()) tracks_demo();                   /* (a first power-on, or another build's layout: the demo) */
+    if (song.spare[0] != 1u) {                         /* (once, on a song from the first build: the keys' arps were on, latched) */
+        for (k = 0; k < NTRKS; k++) { perfs[k].arp_on = 0; perfs[k].arp_hold = 0; loaded_perfs[k] = perfs[k]; }
+        song.spare[0] = 1;
+    }
     for (k = 0; k < NTRKS; k++) scene_ats[k] = 1;
     sel_set(1u + TR_PAD);
     aat_on = !set.aat_off;
@@ -1517,7 +1524,10 @@ static void app_loop(void)
                 changed();
             }
     }
-    if (b & (1u << BTN_PLAY)) seq_play_req = seq_playing ? 2u : 1u;   /* the song: start (from its first section), stop */
+    if (b & (1u << BTN_PLAY)) {                       /* the song: start (from its first section), stop: and every note */
+        if (seq_playing) all_notes_off();
+        seq_play_req = seq_playing ? 2u : 1u;
+    }
     if (b & (1u << BTN_SEQ)) page = page >= PG_SONG && page < PG_AUTOM ? page + 1u : PG_SONG;   /* SONG SECTION CHORDS MIX AUTOMATION */
     if ((b & (1u << BTN_OCT_DOWN) && fm1_in.buttons >> BTN_OCT_UP & 1u) || (b & (1u << BTN_OCT_UP) && fm1_in.buttons >> BTN_OCT_DOWN & 1u)) {
         all_notes_off(); say("ALL NOTES OFF");          /* OCT- with OCT+: panic */

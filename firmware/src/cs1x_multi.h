@@ -141,7 +141,7 @@ static void song_demo(void)
     song.nsect = 6;
     song.bass_pat = 1; song.arp_pat = 0; song.pad_gate = 3;   /* ROLLING, UP 16, TRANCE 1 */
     song.bass_oct = 2; song.arp_oct = 2; song.pad_oct = 2;
-    song.duck = 90; song.kick_decay = 64; song.swing = 0;
+    song.duck = 90; song.kick_decay = 64; song.swing = 0; song.spare[0] = 1;
     song.level[0] = 112; song.level[1] = 104; song.level[2] = 92; song.level[3] = 96;
     for (i = 0; i < 6u; i++) song.sect[i] = S[i];
     for (; i < NSECT; i++) song.sect[i] = S[2];
@@ -177,7 +177,8 @@ static void nq_put(uint32_t trk, uint32_t note, uint32_t vel, uint32_t on)
 }
 static uint8_t live_trk = 1u + TR_PAD;                    /* the track the keys play (the selected one: 0 DRUMS) */
 static void voice_on(uint32_t note, uint32_t vel) { nq_put(live_trk, note, vel, 1); }   /* (the main loop's notes) */
-static void voice_off(uint32_t note) { nq_put(live_trk, note, 0, 0); }
+static void voice_off(uint32_t note) { nq_put(0xFFu, note, 0, 0); }   /* (every track: the key may have
+                                                                        * started it on a track since deselected) */
 static void drum_hit(uint32_t lane, uint32_t vel, uint32_t at);
 
 /* ---- the transport and the position (the interrupt's; the main loop reads them) */
@@ -270,6 +271,8 @@ static void seq_block(void)
             if (e->on) drum_hit(DMAP[e->note % 12u], e->vel, 0);
         }
         else if (e->on) voice_on_t(e->trk - 1u, e->note, e->vel);
+        else if (e->trk == 0xFEu) { voices_off_t(TR_BASS); voices_off_t(TR_ARP); voices_off_t(TR_PAD); }
+        else if (e->trk == 0xFFu) { voice_off_t(TR_BASS, e->note); voice_off_t(TR_ARP, e->note); voice_off_t(TR_PAD, e->note); }
         else voice_off_t(e->trk - 1u, e->note);
         nq_r = r + 1u;
     }
